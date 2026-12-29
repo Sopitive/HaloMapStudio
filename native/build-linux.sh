@@ -3,20 +3,18 @@
 #
 # Same sources as the Windows build -- the only difference is this script's
 # include path (native/compat, which supplies a <windows.h> shim over POSIX) and
-# the translation-unit list below. The live-game injection TUs (Forge*,
-# FramePump*, *Snapshot, dllmain) are excluded: they hook a running MCC, which
-# is a Windows process, so they only exist in the Windows DLL.
+# the translation-unit list below (dllmain is Windows-only).
 set -euo pipefail
 cd "$(dirname "$0")"
 
 SRC=MccMapStudioDLL
-OUT=build-linux
+OUT=${OUT:-build-linux}
 mkdir -p "$OUT/obj"
 
 CXXFLAGS="-std=c++20 -fPIC -O2 -w -fvisibility=hidden -Icompat -I$SRC"
 CFLAGS="-fPIC -O2 -w"
 
-# Offline parsing / decode only.
+# Offline parsing / decode.
 TUS=(
   MapCacheCommon MapCacheUnload MapBspParser MapModelParser MapBitmapParser
   LightmapParser Logging
@@ -35,7 +33,7 @@ for t in "${TUS[@]}"; do
 done
 
 echo ">> compiling compat layer"
-for c in hms_win_compat hms_linux_stubs; do
+for c in hms_win_compat; do
   g++ $CXXFLAGS -c "compat/$c.cpp" -o "$OUT/obj/$c.o"
   OBJS+=("$OUT/obj/$c.o")
 done

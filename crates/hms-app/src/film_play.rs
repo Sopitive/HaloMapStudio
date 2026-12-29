@@ -7914,7 +7914,7 @@ impl ActorDriver {
         native: &hms_native::NativeDll,
         cache: hms_native::CacheHandle,
         scene: &dyn crate::objscene::ObjectScene,
-        objects: &[hms_ipc::ObjectInfo],
+        objects: &[crate::objinfo::ObjectInfo],
     ) {
         use crate::ragdoll;
         self.ragdolls_shown = 0;
@@ -8170,7 +8170,7 @@ impl ActorDriver {
     fn nearby_object_tris(
         &mut self,
         scene: &dyn crate::objscene::ObjectScene,
-        objects: &[hms_ipc::ObjectInfo],
+        objects: &[crate::objinfo::ObjectInfo],
         mn: glam::Vec3,
         mx: glam::Vec3,
     ) -> Vec<[glam::Vec3; 3]> {

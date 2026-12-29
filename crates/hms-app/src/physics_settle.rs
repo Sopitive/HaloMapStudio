@@ -1061,7 +1061,7 @@ const CANDIDATE_DROP: f32 = 200.0;
 /// returned pose.
 pub fn settle_in_scene(
     scene: &dyn crate::objscene::ObjectScene,
-    objects: &[hms_ipc::ObjectInfo],
+    objects: &[crate::objinfo::ObjectInfo],
     datum: u32,
     extra_tris: &[[Vec3; 3]],
     params: &SettleParams,

@@ -11,6 +11,8 @@ pub const DEFAULT_SCRIPT: &str = "\
 # place <name|#idx> [at X Y Z | rel <datum> DX DY DZ | onface <datum> <dir> | camera]
 # move <datum> DX DY DZ    moveto <datum> X Y Z    rotate <datum> <x|y|z> DEG
 # set <datum> <field> <value>   fields: team color label spawnseq scale cached_type respawn shape
+#     Reach: physics normal|fixed|phased   symmetry both|never|symmetric|asymmetric
+#     at_start|unique_spawn|shortcut|hide_unless_required on|off   placement clips channel passability location_name parent
 #     radius|width|length|top|bottom <wu>   b0..b3 <raw>
 #     scaled on|off|default   shadow on|off|default   (per-object PSEUDO-flags, not saved to the .mvar;
 #     default = auto: scaled <- has the 'scale' label, shadow <- GREEN team + 'scale' label)
@@ -782,7 +784,7 @@ pub fn parse_line(line: &str) -> Result<Option<EditorCommand>, String> {
             EditorCommand::Camera(c)
         }
         "list" => match t.get(1).map(|s| s.to_lowercase()).as_deref() {
-            Some("palette") | Some("pal") => EditorCommand::ListPalette(t.get(2).map(|s| s.to_string())),
+            Some("palette") | Some("pal") => EditorCommand::ListPalette(t.get(2..).map(|s| s.join(" "))),
             Some("types") | Some("type") => EditorCommand::ListTypes,
             Some("maps") | Some("map") => EditorCommand::ListMaps(t.get(2).map(|s| s.to_string())),
             Some("variants") | Some("variant") => parse_variants(&t[2..])?,

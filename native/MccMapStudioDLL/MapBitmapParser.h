@@ -2,8 +2,7 @@
 // =============================================================================
 // Self-contained C++ bitmap-tag decoder for Halo MCC HaloReach .map files
 // (the tag layouts follow Reclaimer's Blam.HaloReach.bitmap definitions).
-// The public C exports below are loaded by crates/hms-native; the DLL keeps
-// all its other (in-process / injection) exports.
+// The public C exports below are loaded by crates/hms-native.
 //
 // All exports are __stdcall and use POD-only signatures so the FFI layer needs
 // no marshaling beyond raw pointers and integers.

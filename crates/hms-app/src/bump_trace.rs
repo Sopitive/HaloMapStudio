@@ -13,7 +13,7 @@
 
 use crate::play_world::{seed_role, PropSession, PropWorld, SeedRole};
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_native::{CacheHandle, NativeDll};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;

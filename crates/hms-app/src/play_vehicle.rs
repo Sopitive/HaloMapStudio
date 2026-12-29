@@ -60,7 +60,7 @@
 use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_native::{CacheHandle, NativeDll};
 
 use crate::objscene::ObjectScene;

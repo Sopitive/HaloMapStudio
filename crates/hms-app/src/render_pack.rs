@@ -22,7 +22,7 @@
 
 use glam::Vec3;
 use std::collections::HashMap;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use serde_json::{json, Value};
 
 use crate::objscene::ObjectScene;

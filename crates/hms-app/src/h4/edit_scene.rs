@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use eframe::wgpu;
 use glam::{Mat4, Quat, Vec3};
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_render::{GpuMesh, MeshRenderer, MeshVertex};
 
 use super::cache::H4Cache;

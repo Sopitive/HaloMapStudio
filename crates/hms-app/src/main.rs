@@ -12,14 +12,19 @@ use std::path::PathBuf;
 use eframe::egui;
 use eframe::egui_wgpu;
 use eframe::wgpu;
-use hms_ipc::{
-    ForgeObjectTableClient, ForgePaletteClient, ObjectInfo, ObjectTableClient, PaletteEntry,
-    TransformQueueClient, WorldSpawnClient,
-};
+use objinfo::ObjectInfo;
 use hms_native::NativeDll;
 use hms_render::{Camera, SceneRenderer};
 
 mod bake_compare;
+mod objinfo; // shared placed-object record (pure data)
+mod tagfile; // #loose-tag  read-only Reach loose source-tag reader (headless `--tag dump|verify|survey`)
+mod lightmap_cli; // #lm-parity  exact (Tool-convention) lightmap bake of a loose-tag level + per-texel compare (headless `--lightmap`)
+mod geomopt; // #geom-pack  optimisation passes (vertex cache, weld, strips, ACMR)
+mod geompack; // #geom-pack  Reach render-geometry packer (P4): stock sbsp geometry <-> mesh <-> packed resource, headless `--geom`
+mod cachewrite; // #cache-writer  Reach .map section model: verify / same-size patch / re-emit (headless `--cache`)
+mod collision_gate; // #coll  P3 collision: stock-vs-rebuilt query oracle + MOPP gates, headless `--coll verify|build|query|mopp-stock`
+mod scenario; // #scn-s0  read-only typed `scnr` access for a Reach cache .map (headless `--scn list|get|objects|lights`)
 mod cmd_server;
 mod construct;
 mod euler;
@@ -44,6 +49,7 @@ mod film_roster; // #film-roster  who was in the room and when: the time-aware p
 mod film_follow; // #film-follow  headless JSON-lines follower for a growing .temp (no GPU, no window)
 mod film_highlight; // #film-highlight  Theater: highlight script-relevant objects + placeholders for invisible ones
 mod film_reader; // #film-reader  Windows-safe reading of a film MCC is still writing
+mod film_vss; // #film-vss  a .temp MCC locks against readers, read through a Volume Shadow Copy (elevated)
 mod film_objects; // #film-objects  object identity/lifetime/labels/zones of a film
 mod film_data; // #film-data  script/CLI read access to decoded film data (megalo variables, events, seats, score)
 mod film_megalo; // #film-megalo  the MEGALO VARIABLES a film records: declarations + value time series
@@ -60,6 +66,7 @@ mod gfxsettings; // Settings ▸ Graphics & performance — the quality ladder a
 mod h2a; // Halo 2 Anniversary (MCC "groundhog") support -- the Halo 4 reader with one constant changed
 mod h3; // Halo 3 (MCC) support -- a Reach-family container (own reader, classic Gen3 resource paging)
 mod h4; // Halo 4 (MCC) support
+mod h4_export; // #h4-export  headless Halo 4 asset exporter (`--h4-export`), for the offline H4 -> Reach library importer
 mod h4_app; // Halo 4 Forge editing in the GUI (palette / objects / save / Object window rows)
 mod headless;
 mod keybinds; // Settings ▸ Controls & keyboard — the rebindable action table every input site reads
@@ -151,6 +158,7 @@ mod screenfx; // Forge special-FX screen effects
 mod obj_identity; // what a clicked object IS (tag path / class / tag id)
 mod modelimport; // #model-import: OBJ/MTL + glTF/GLB readers (materials + textures)
 mod objscene; // the game-agnostic object-scene trait (Reach SceneController / Halo 4 H4ObjectScene)
+mod reach_properties;
 mod script;
 mod script_host;
 // #snap-array: pure geometry for the oriented face snap, edge alignment and line arrays.
@@ -161,20 +169,10 @@ mod xgame; // #xgame cross-game map-variant conversion (object catalog + equival
 use scene::SceneController;
 use objscene::objscene_parts_mut;
 
-/// Status text when the live player pose is unavailable (the pose MMF only exists with the
-/// injected DLL, i.e. the `injection` build attached to a running game).
-const NO_PLAYER_POSE: &str = if cfg!(feature = "injection") {
-    "No player pose (inject + be in a game)."
-} else {
-    "No player pose (live-game feature; injection build only)."
-};
-
-/// Payload DLL filename. Defined here (not in hms-inject) so the offline `dll_path`
-/// plumbing compiles with the `injection` feature OFF (hms-inject not linked).
+/// Native parser library filename (the offline map parsers; Windows PE).
 #[cfg(windows)]
 pub(crate) const PAYLOAD_DLL: &str = "HaloMapStudioDLL.dll";
-/// Same sources, ELF instead of PE: built by `native/build-linux.sh`. Only the
-/// offline parsers are present -- the injection TUs are Windows-only.
+/// Same sources, ELF instead of PE: built by `native/build-linux.sh`.
 #[cfg(not(windows))]
 pub(crate) const PAYLOAD_DLL: &str = "libhalomapstudio.so";
 
@@ -201,6 +199,35 @@ fn main() -> eframe::Result<()> {
     // base map id + object count, then exits. Used to catalog Reach map ids offline.
     {
         let args: Vec<String> = std::env::args().collect();
+        // #cache-writer: `hms-app --cache <verify|rewrite|peek|deflate-bench> ...` runs headless (no window, no GPU, no editor)
+        // and exits; `--json` prints the library's serde report. See cachewrite::USAGE.
+        // #h4-export: `hms-app --h4-export <list|export> ...` -- headless, read-only Halo 4 model / material / bitmap export (see h4_export::USAGE).
+        if let Some(pos) = args.iter().position(|a| a == "--h4-export" || a == "--h2a-export") {
+            std::process::exit(h4_export::cli(&args[pos + 1..]));
+        }
+        if let Some(pos) = args.iter().position(|a| a == "--cache") {
+            std::process::exit(cachewrite::cli(&args[pos + 1..]));
+        }
+        // #lm-parity: `hms-app --lightmap <compare|gates|bake> ...` headless exact lightmap bake vs the shipped atlas.
+        if let Some(pos) = args.iter().position(|a| a == "--lightmap") {
+            std::process::exit(lightmap_cli::cli(&args[pos + 1..]));
+        }
+        // #scn-s0: `hms-app --scn <list|get|objects|lights> <map> ...` -- headless read-only scenario reader (see scenario::USAGE).
+        if let Some(pos) = args.iter().position(|a| a == "--scn") {
+            std::process::exit(scenario::cli(&args[pos + 1..]));
+        }
+        // #loose-tag: `hms-app --tag <dump|verify|survey> ...` -- headless read-only loose-tag reader (see tagfile::USAGE).
+        // #geom-pack: `hms-app --geom <verify|repack|room|optimise> ...` -- headless render-geometry packer (see geompack::USAGE).
+        if let Some(pos) = args.iter().position(|a| a == "--geom") {
+            std::process::exit(geompack::cli(&args[pos + 1..]));
+        }
+        if let Some(pos) = args.iter().position(|a| a == "--tag") {
+            std::process::exit(tagfile::cli(&args[pos + 1..]));
+        }
+        // #coll: `hms-app --coll <verify|build|query|mopp-stock> ...` -- headless collision BSP / MOPP builder + oracle (see collision_gate::USAGE).
+        if let Some(pos) = args.iter().position(|a| a == "--coll") {
+            std::process::exit(collision_gate::cli(&args[pos + 1..]));
+        }
         // #model-import: `hms-app --model-info <model.glb|.gltf|.obj> [more ...]` — print-only
         // report of what the model-import readers get out of a file (parts, materials, decoded
         // textures, UV coverage, and every note about something clamped or unsupported). This is
@@ -569,6 +596,12 @@ fn main() -> eframe::Result<()> {
                     println!("  PAGE cache: {ph} hits, {pi} inflates ({pmb:.0} MB, {pms:.0} ms CPU-sum), {ps} stores");
                     let failed = scene.count_failed_models(&uniq);
                     println!("decode FAILED (null) models: {}", failed);
+                    // Name them: an object whose model decodes to nothing is loaded and saved but never drawn.
+                    for &t in &uniq {
+                        if scene.count_failed_models(&[t]) == 0 { continue; }
+                        let n = tags.iter().filter(|&&x| x == t).count();
+                        println!("  no geometry: mode=0x{t:x} '{}' x{n}", scene.tag_name_of(t));
+                    }
                     // AMORTIZATION PROOF: decode the SAME variant's models again. With the cache
                     // warm from the first pass, this is the true per-subsequent-variant cost in a
                     // batch that loads the base map + palette once. Then time resolve+build too.
@@ -592,6 +625,7 @@ fn main() -> eframe::Result<()> {
                     let pal_tags = scene.forge_palette_model_tags();
                     let npw = scene.predecode_tags(&pal_tags);
                     println!("FULL-PALETTE pre-warm (one-time batch setup): {} ms  ({} more models decoded, {} palette types total)", t_pw.elapsed().as_millis(), npw, pal_tags.len());
+                    println!("palette decode FAILED (null) models: {}", scene.count_failed_models(&pal_tags));
                 }
             }
             std::process::exit(0);
@@ -2250,22 +2284,6 @@ fn raycast_tris(origin: glam::Vec3, dir: glam::Vec3, tris: &[[glam::Vec3; 3]]) -
     (best < f32::MAX).then_some(best)
 }
 
-/// A full object pose (position + forward/up basis) for the undo history.
-#[derive(Clone, Copy)]
-struct Pose {
-    pos: [f32; 3],
-    fwd: [f32; 3],
-    up: [f32; 3],
-}
-
-/// One reversible pose edit (move or rotate).
-#[derive(Clone, Copy)]
-struct PoseEdit {
-    datum: u32,
-    before: Pose,
-    after: Pose,
-}
-
 /// Blender-style modal transform. Grab (move) or Rotate, with optional axis lock,
 /// global/local space, and Ctrl "magnet" snapping. Started by G/R/Shift+D, driven by the
 /// mouse each frame relative to `start_pointer`, confirmed by click/Enter, cancelled by Esc.
@@ -2355,8 +2373,8 @@ impl ConstructOp {
 /// PartialEq so a script run that changed nothing can drop the step it pushed.
 #[derive(PartialEq)]
 struct EditSnapshot {
-    mvar_objects: Vec<hms_ipc::ObjectInfo>,
-    local_objects: Vec<hms_ipc::ObjectInfo>,
+    mvar_objects: Vec<crate::objinfo::ObjectInfo>,
+    local_objects: Vec<crate::objinfo::ObjectInfo>,
     mvar_meta: std::collections::HashMap<u32, ObjMeta>,
     mvar_colors: std::collections::HashMap<u32, (u8, u8)>,
     selected_set: Vec<u32>,
@@ -2727,8 +2745,6 @@ struct App {
     /// Fingerprint of the object pipeline's inputs the last time it was rebuilt (#gfx-perf);
     /// `None` = rebuild unconditionally.
     objects_sig: Option<u64>,
-    /// Next time `ensure_clients` may probe for the live-game shared memory (#gfx-perf).
-    ipc_retry_at: Option<std::time::Instant>,
     /// Fingerprint of the object set the active screen-FX composition was derived from, so the
     /// per-frame walk only runs when the set actually changed (#gfx-perf).
     screenfx_objects_fp: Option<u64>,
@@ -2773,10 +2789,6 @@ struct App {
     /// HMS_FRAMEPROF=1 print-only frame profiler -- [frame start, stage laps] for the
     /// current update() plus a rolling 300-frame summary (see the end of `update`).
     frame_prof: Option<(std::time::Instant, [f32; 6], Vec<[f32; 7]>)>,
-    /// Visible on-screen Forge-object diagnostic (shown in the top status bar) so the
-    /// in-memory forge-load pipeline can be diagnosed WITHOUT a console — reports which link
-    /// broke (table connected? palette loaded? placements read? map match? placed?).
-    forge_diag: String,
     /// Set to true to tell the in-flight load worker to bail out early so a newly
     /// selected map can start loading immediately instead of waiting for the old one.
     load_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -2785,9 +2797,6 @@ struct App {
     /// Per-object flag overrides read from a project, waiting for its variant to
     /// render (the meta table is rebuilt from the .mvar, then these are re-applied by slot/datum).
     pending_obj_flags: Option<Vec<project::ProjObjFlags>>,
-    objtable: Option<ObjectTableClient>,
-    forge_table: Option<ForgeObjectTableClient>,
-    transform_queue: Option<TransformQueueClient>,
     last_objects: Vec<ObjectInfo>,
     /// #seat-entry  The last thing entering or leaving a vehicle seat said, shown under the
     /// test-mode status line.
@@ -2973,9 +2982,6 @@ struct App {
     /// the list?" window is up for it. Clicking a recent entry NEVER silently does nothing.
     recent_gone: Option<recent::RecentItem>,
 
-    // Forge-palette spawn IPC (opened lazily; the injected DLL connects to the
-    // same named MMF). Places objects through the game's forge system.
-    world_spawn: Option<WorldSpawnClient>,
     spawn_status: String,
     /// Themed variant open dialog. Because .mvar files are named by random UUID-like ids, this
     /// browser lists each file with its parsed TITLE + DESCRIPTION so users can find variants by name.
@@ -3125,6 +3131,12 @@ struct App {
     film_follow_len: u64,
     /// #film-reader  The open read-only handle the follow polls the size of (kept across polls).
     film_follow_handle: Option<(std::path::PathBuf, std::fs::File)>,
+    /// #film-vss  The followed `.temp` is locked by MCC and read through shadow-copy snapshots
+    /// (no handle is kept, so `film_follow_handle` stays empty).
+    film_follow_snapshot: bool,
+    /// #film-vss  A film that could not be opened because MCC holds it and this process is not
+    /// elevated: the status bar offers "Relaunch as administrator" for it.
+    film_admin_offer: Option<std::path::PathBuf>,
     /// #film-live  When to next look at the file's length. Checking costs one `stat`, but
     /// re-decoding does not, so it is rate-limited rather than done per frame.
     film_follow_next: Option<std::time::Instant>,
@@ -3246,24 +3258,11 @@ struct App {
     /// `dialog shot <path>` test hook; serviced in `update` via `ViewportCommand::Screenshot`.
     egui_shot_request: Option<std::path::PathBuf>,
     egui_shot_pending: Option<std::path::PathBuf>,
-    /// Spawn-WITH-POSE + live-networked spawn. METHOD_DEFAULT places via
-    /// object_placement_data_new/object_new/setpose; METHOD_LIVE adds the networking
-    /// authority handover for a live session.
-    forge_spawn: Option<hms_ipc::ForgeSpawnClient>,
-    /// Full forge-object property editor (team/color/pose/delete) via MMF.
-    forge_edit: Option<hms_ipc::ForgeObjectEditClient>,
-    /// Cached forge rows (forge_idx, datum, team, color) for the props panel.
-    forge_rows: Vec<(u32, u32, u8, u8)>,
     /// Properties-panel edit buffers, synced to `props_for` when selection changes.
     props_for: Option<u32>,
     /// The selected object's material-inspector triple, resolved ONCE per selection change
     /// (native open_model + shader walk on the UI thread — too slow to redo every frame).
     props_mat: Option<(u32, u32, u32)>,
-    edit_team: u8,
-    edit_color: u8,
-    /// Live (injected) scale slider value.
-    #[cfg(feature = "injection")]
-    edit_scale: f32,
     /// The map's ACTIVE scale convention — drives how SCALE objects render (their spawn_seq is
     /// decoded under this) and is the SOURCE for "Convert to X330". Default X330 (what most
     /// modern gametypes author); switch it when a map was made in 33X/47X/71X. Cosmic (Red team)
@@ -3648,29 +3647,7 @@ struct App {
     /// list to the new row once).
     obj_list_last_sel: Option<u32>,
 
-    // MapInfo MMF — the injected DLL publishes the running scenario; used to
-    // auto-select which detected map is loaded in the game.
-    map_info: Option<hms_ipc::MapInfoClient>,
-    pose_client: Option<hms_ipc::PoseSnapshotClient>,
-    follow_player: bool,
-    auto_selected: bool,
     booted: bool,
-    /// Throttles auto-attach retries until the DLL is injected + publishing.
-    #[cfg(feature = "injection")]
-    attach_timer: Option<std::time::Instant>,
-    /// Cached "MCC is running" (refreshed by the throttled auto-attach, so the
-    /// status ladder doesn't enumerate processes every frame).
-    #[cfg(feature = "injection")]
-    mcc_running: bool,
-    undo_stack: Vec<PoseEdit>,
-    redo_stack: Vec<PoseEdit>,
-
-    // Master palette browser.
-    palette_client: Option<ForgePaletteClient>,
-    palette: Vec<PaletteEntry>,
-    /// Master-palette row picked for a live spawn (injection build only).
-    #[cfg(feature = "injection")]
-    selected_palette: Option<usize>,
 }
 
 /// #seat-entry  Fold the set of datums whose PLACEMENT is hidden into the object-pipeline
@@ -3804,13 +3781,11 @@ impl App {
         // Auto-detected maps + pre-select the last-loaded one (persisted).
         let map_candidates = mapcat::enumerate();
         // HMS_MAP=<stem|path> dev override: force a specific map (e.g. forge_halo) for
-        // headless autoshot testing, independent of whatever map the live game is
-        // running (which auto_select would otherwise pick). Matches by stem/name/path
-        // substring. When set, we mark auto_selected so the MapInfo live-map override
-        // is skipped.
+        // headless autoshot testing. Matches by stem/name/path substring.
         let forced_map = std::env::var("HMS_MAP").ok().filter(|s| !s.is_empty());
         // Auto-update controller; a `--resume-after-update` start restores its recovery snapshot
         // instead of the persisted last variant.
+        film_vss::startup(); // #film-vss  elevated: delete snapshots an earlier run left behind
         let updater = updater::Updater::new(&std::env::args().collect::<Vec<_>>());
         let resume_pending = updater.resume_recovery.is_some();
         let selected_map = if let Some(want) = &forced_map {
@@ -3922,7 +3897,6 @@ impl App {
             gfx,
             noopt: std::env::var("HMS_NOOPT").is_ok(),
             objects_sig: None,
-            ipc_retry_at: None,
             screenfx_objects_fp: None,
             show_graphics: false,
             // Controls & keyboard (issue #2). A missing or half-corrupt file falls back to the
@@ -3938,14 +3912,10 @@ impl App {
             gfx_still: 0,
             bench: gfxbench::Bench::from_env(),
             frame_prof: std::env::var("HMS_FRAMEPROF").is_ok().then(|| (std::time::Instant::now(), [0.0; 6], Vec::new())),
-            forge_diag: String::new(),
             load_handle: None,
             load_cancel: None,
             obj_globals: forge_scale::GlobalFlags::load(),
             pending_obj_flags: None,
-            objtable: ObjectTableClient::open().ok(),
-            forge_table: ForgeObjectTableClient::open().ok(),
-            transform_queue: TransformQueueClient::open().ok(),
             last_objects: Vec::new(),
             vehicle_note: String::new(),
             forge_fx_enabled: screenfx::load_enabled_setting(),
@@ -3977,16 +3947,15 @@ impl App {
             h4_edit: Default::default(),
             h4_map_spawn_markers: 0,
             dll_path,
-            // Offline (default) build talks about editing variant files, not injecting MCC.
-            status: if cfg!(feature = "injection") { "Ready. Attach MCC, then Inject." } else { "Ready. Open a .mvar variant or map to edit." }.to_string(),
-            world_spawn: WorldSpawnClient::open().ok(),
+            status: "Ready. Open a .mvar variant or map to edit.".to_string(),
             spawn_status: String::new(),
             variant_browser_open: false,
             pending_open_variant: None,
             film_scene_retry: None,
             film_own_scene: None,
             film_pending_scene_map: None,
-            pending_open_film: None,
+            // #film-vss  an elevated relaunch reopens the film it was started for
+            pending_open_film: film_vss::film_arg(&std::env::args().collect::<Vec<_>>()).map(|p| (p, 2)),
             pending_import_prefab: None,
             prefab_ui: Default::default(),
             prefab_browser_recent: Vec::new(),
@@ -4018,6 +3987,8 @@ impl App {
             film_hl: film_highlight::State::load(),
             film_follow_len: 0,
             film_follow_handle: None,
+            film_follow_snapshot: false,
+            film_admin_offer: None,
             film_follow_next: None,
             film_follow_rx: None,
             film_follow_note: String::new(),
@@ -4068,15 +4039,8 @@ impl App {
             variant_browser_force_size: None,
             egui_shot_request: None,
             egui_shot_pending: None,
-            forge_spawn: hms_ipc::ForgeSpawnClient::open().ok(),
-            forge_edit: hms_ipc::ForgeObjectEditClient::open().ok(),
-            forge_rows: Vec::new(),
             props_for: None,
             props_mat: None,
-            edit_team: 0,
-            edit_color: 0,
-            #[cfg(feature = "injection")]
-            edit_scale: 1.0,
             sc_convention: forge_scale::load_convention(), // #scale-use: the convention you build for, remembered
             show_scale_converter: false,
             prop_scale_edit: None,
@@ -4252,22 +4216,8 @@ impl App {
             obj_list_filter_cached: String::new(),
             obj_list_anchor: None,
             obj_list_last_sel: None,
-            map_info: hms_ipc::MapInfoClient::open().ok(),
-            pose_client: hms_ipc::PoseSnapshotClient::open().ok(),
-            follow_player: false,
             // When HMS_MAP forces a map, suppress the live-map auto-select entirely.
-            auto_selected: forced_map.is_some(),
             booted: false,
-            #[cfg(feature = "injection")]
-            attach_timer: None,
-            #[cfg(feature = "injection")]
-            mcc_running: false,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            palette_client: ForgePaletteClient::open().ok(),
-            palette: Vec::new(),
-            #[cfg(feature = "injection")]
-            selected_palette: None,
         }
     }
 
@@ -5387,91 +5337,18 @@ impl App {
         }
     }
 
-    /// If the injected DLL has published the running scenario, auto-select the
-    /// matching detected map (once). Retail MCC usually strips the name/path, so
-    /// this is best-effort — the dropdown is always the fallback.
-    fn auto_select_loaded_map(&mut self) {
-        if self.auto_selected {
-            return;
-        }
-        let Some(mi) = &self.map_info else { return };
-        let info = mi.read();
-        if !info.valid {
-            return;
-        }
-        let want_path = info.map_path.to_lowercase();
-        let want_name = info.scenario_name.to_lowercase();
-        let hit = self.map_candidates.iter().position(|c| {
-            (!want_path.is_empty() && c.path.to_string_lossy().to_lowercase() == want_path)
-                || (!want_name.is_empty()
-                    && (c.scenario_name.to_lowercase() == want_name
-                        || want_name.ends_with(&c.stem.to_lowercase())))
-        });
-        if let Some(i) = hit {
-            self.selected_map = Some(i);
-            self.auto_selected = true;
-            // Auto-load it — no click needed ("resolve the map and everything").
-            if self.scene_ctl.is_some() {
-                self.load_map();
-            } else {
-                let hint = if cfg!(feature = "injection") { " (inject to parse)" } else { "" };
-                self.map_status = format!("Loaded map detected: {}{hint}.", self.map_candidates[i].label());
-            }
-        } else if info.scenario_datum != 0 {
-            self.auto_selected = true;
-            self.map_status = format!(
-                "Game map detected (datum {:#010X}) — pick it from the list.",
-                info.scenario_datum
-            );
-        }
-    }
-
-    /// True only when MCC's live-published map is the SAME map the viewer has loaded,
-    /// so the live engine object pool's tag ids are valid in the viewer's own tag cache.
-    /// Biased toward FALSE (skip live objects) whenever the maps can't be positively
-    /// matched — a false negative just hides live objects; a false positive crashes the
-    /// viewer by decoding foreign tags.
-    fn live_map_matches(&self) -> bool {
-        let Some(mi) = self.map_info.as_ref().map(|m| m.read()) else {
-            return false;
-        };
-        if !mi.valid {
-            return false;
-        }
-        let stem = |s: &str| {
-            std::path::Path::new(s)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .unwrap_or_default()
-        };
-        let mine = stem(&self.map_path);
-        if mine.is_empty() {
-            return false;
-        }
-        let theirs_path = stem(&mi.map_path);
-        let theirs_name = mi.scenario_name.to_lowercase();
-        (!theirs_path.is_empty() && (mine == theirs_path || theirs_path.ends_with(&mine) || mine.ends_with(&theirs_path)))
-            || (!theirs_name.is_empty() && (theirs_name == mine || theirs_name.ends_with(&mine) || theirs_name.ends_with(&format!("\\{mine}")) || theirs_name.ends_with(&format!("/{mine}"))))
-    }
-
     /// `anim_time` = the frame's animation clock (egui time, seconds) — drives the flash
     /// lights' periodic colour/intensity when the SimpleLights uniform is re-packed.
     fn tick_scene(&mut self, anim_time: f32) {
-        // On first tick: if the game isn't publishing a map (not attached) but we
-        // remembered a map from last time, reopen it automatically.
+        // On first tick: reopen the map we remembered from last time.
         if !self.booted {
             self.booted = true;
-            let game_map = self.map_info.as_ref().map(|m| m.read().valid).unwrap_or(false);
-            // HMS_MAP forces its map regardless of the running game; otherwise only
-            // auto-reopen the persisted map when the game isn't publishing one.
-            let forced = std::env::var("HMS_MAP").is_ok();
             // a Halo 4 / H2A / Halo 3 map needs no native DLL (pure-Rust readers) #h3
             let pure_rust = self.selected_map.and_then(|i| self.map_candidates.get(i)).map_or(false, |c| c.game != mapcat::Game::Reach);
-            if (forced || !game_map) && self.selected_map.is_some() && (self.scene_ctl.is_some() || pure_rust) {
+            if self.selected_map.is_some() && (self.scene_ctl.is_some() || pure_rust) {
                 self.load_map();
             }
         }
-        self.auto_select_loaded_map();
         // A variant whose first render placed 0 objects (scene/forge-palette
         // not warm yet) is retried here for a few ticks, so opening it once is enough.
         if self.variant_retry.is_some() && self.load_rx.is_none() && self.scene_ctl.is_some() {
@@ -5492,26 +5369,17 @@ impl App {
             let (v, attempts) = self.film_scene_retry.take().unwrap();
             self.film_render_scene(v, attempts);
         }
-        // HMS_DIAG object-path trace (throttled ~1/sec) so a live run reveals where the
-        // forge-object pipeline breaks: MMF connected? object count? mode_tags resolved?
+        // HMS_DIAG object-path trace (throttled ~1/sec): object count, mode_tags resolved?
         let diag = {
             use std::sync::atomic::{AtomicU32, Ordering};
             static N: AtomicU32 = AtomicU32::new(0);
             std::env::var("HMS_DIAG").is_ok() && N.fetch_add(1, Ordering::Relaxed) % 60 == 0
         };
-        // The LIVE engine object pool (objtable) carries MCC's tag ids for MCC's
-        // CURRENTLY-loaded map. Feeding those ids into the VIEWER's own tag cache (a
-        // possibly-DIFFERENT map) would make the native open_model/decode dereference an
-        // out-of-range tag entry. Only trust live tags when MCC's live map matches the
-        // viewer's loaded cache; otherwise render ONLY the viewer's own scenario +
-        // locally-placed objects (always valid).
-        // #gfx-perf: nothing that feeds the object lanes has changed since the last tick, no
-        // live game is publishing, and the scene has no decode/rebuild work left to budget — so
+        // #gfx-perf: nothing that feeds the object lanes has changed since the last tick
+        // and the scene has no decode/rebuild work left to budget — so
         // the whole merge + override-map rebuild + signature hash + screen-FX recomposition below
         // would produce exactly what is already on screen. Skip to the per-frame tail.
         if !self.noopt
-            && self.objtable.is_none()
-            && self.forge_table.is_none()
             && !self.objscene().map(|s| s.rebuild_pending()).unwrap_or(false)
         {
             let sig = self.object_pipeline_sig();
@@ -5521,84 +5389,13 @@ impl App {
             }
             self.objects_sig = Some(sig);
         } else {
-            // Live game attached (or still streaming): the inputs are outside our control, so
-            // never cache. Drop the fingerprint so the first idle frame re-takes it.
+            // Still streaming (or optimisations off): never cache. Drop the fingerprint so the
+            // first idle frame re-takes it.
             self.objects_sig = None;
         }
-        let live_map_matches = self.live_map_matches();
-        // Live objects from the game MMF (empty when no game / map mismatch) MERGED with
-        // locally-placed objects (standalone forge editor) so placed objects render with OR
-        // without a live game. No early-return: local objects must render even when objtable=None.
-        let live = if live_map_matches {
-            self.objtable.as_ref().map(|ot| ot.read()).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        // LIVE object-table count in isolation. If objtable is connected but this is
-        // 0 while a game is running, the DLL isn't publishing the pool (client-side
-        // zero-active-pool / AOB-scan fail) — a RUNTIME issue, not a viewer read gap.
-        let live_count = live.len();
-        let mut objects = live;
-        // FORGE-TABLE placements. The engine object pool reads EMPTY client-side (the
-        // documented CLIENT_OBJ_DIAG condition) — but placed forge objects still live in the
-        // AOB-scanned forge table, which carries pos/fwd/up. Render them from there, MERGED
-        // with the live pool (dedup by datum so an object present in both isn't doubled),
-        // resolving the render model through the master palette:
-        // type_key=(ItemCategory<<8)|ItemVariant matches PaletteEntry.variant_index
-        // → mode_tag_id (fall back to the category high byte if no exact variant match).
-        // Not gated on live_map_matches: the whole native decode path is SEH-wrapped
-        // (SehParseModeTag / DecodeGeometry / DecodeUVs / SehResolveDiffuse / GetParsedBitmap
-        // all __try/__except → return failure), so a foreign tag just fails and is skipped.
-        let mut forge_rendered = 0usize;
-        let mut forge_placements_read = 0usize;
-        let mut forge_skipped_nomodel = 0usize;
-        {
-            if let Some(ft) = self.forge_table.as_ref() {
-                let existing: std::collections::HashSet<u32> = objects.iter().map(|o| o.datum).collect();
-                for p in ft.read_placements() {
-                    forge_placements_read += 1;
-                    let want_datum = if p.datum != 0 { p.datum } else { 0xF000_0000 | p.forge_idx };
-                    if existing.contains(&want_datum) { continue; }
-                    let mode = self
-                        .palette
-                        .iter()
-                        .find(|e| e.variant_index == p.type_key)
-                        .or_else(|| self.palette.iter().find(|e| (e.variant_index >> 8) == (p.type_key >> 8)))
-                        .map(|e| e.mode_tag_id)
-                        .unwrap_or(0);
-                    if mode == 0 || mode == 0xFFFF_FFFF {
-                        forge_skipped_nomodel += 1;
-                        continue;
-                    }
-                    let fwd = if p.fwd.iter().all(|v| v.is_finite()) && p.fwd.iter().any(|&v| v.abs() > 1e-4) {
-                        p.fwd
-                    } else {
-                        [1.0, 0.0, 0.0]
-                    };
-                    let up = if p.up.iter().all(|v| v.is_finite()) && p.up.iter().any(|&v| v.abs() > 1e-4) {
-                        p.up
-                    } else {
-                        [0.0, 0.0, 1.0]
-                    };
-                    objects.push(hms_ipc::ObjectInfo {
-                        datum: want_datum,
-                        type_sig: 0,
-                        sig0: 0,
-                        sig1: 0,
-                        pos: p.pos,
-                        health: 1.0,
-                        shield: 1.0,
-                        mode_tag: mode,
-                        fwd,
-                        up,
-                        attached: [0; 8],
-                        primary_tag: 0,
-                        variant_name_sid: 0,
-                    });
-                    forge_rendered += 1;
-                }
-            }
-        }
+        // Locally-placed objects (standalone forge editor) MERGED with the variant and scenario
+        // objects below.
+        let mut objects: Vec<ObjectInfo> = Vec::new();
         // Merge the base scenario's PERMANENT scenery (already filtered by the
         // placement-flag test `& 0x41 == 0`, so spawn/forge content the variant owns is excluded).
         // This set is background/built-in scenery the engine always places on map load — Highlands'
@@ -5624,22 +5421,14 @@ impl App {
         // and nothing about the user's unsaved variant changes. `maybe_rebuild` hashes the set it
         // is given, so starting and ending a ride each cost exactly one rebuild.
         let hidden = self.play.as_ref().map(|p| p.hidden_datums()).unwrap_or_default();
-        // Always-on, on-screen forge diagnostic — no console needed. Shows exactly which
-        // link of the in-memory forge pipeline is broken.
-        self.forge_diag = format!(
-            "forge: table={} palette={} map_match={} live_pool={} placements_read={} placed={} skipped_nomodel={}",
-            self.forge_table.is_some(), self.palette.len(), live_map_matches,
-            live_count, forge_placements_read, forge_rendered, forge_skipped_nomodel,
-        );
         if diag {
             let valid = objects.iter().filter(|o| o.mode_tag != 0 && o.mode_tag != 0xFFFF_FFFF).count();
             let sample: Vec<u32> = objects.iter().take(5).map(|o| o.mode_tag).collect();
             eprintln!(
-                "HMS_DIAG OBJ live={} forge_table={} scenario={} local={} total={} valid_mode_tag={} sample_mode_tags={:x?} has_cache={} objtable_connected={} forge_table_connected={} palette={}",
-                live_count, forge_rendered, self.scenario_objects.len(), self.local_objects.len(),
+                "HMS_DIAG OBJ scenario={} local={} total={} valid_mode_tag={} sample_mode_tags={:x?} has_cache={}",
+                self.scenario_objects.len(), self.local_objects.len(),
                 objects.len(), valid, sample,
                 self.objscene().map(|s| s.has_cache()).unwrap_or(false),
-                self.objtable.is_some(), self.forge_table.is_some(), self.palette.len()
             );
         }
         // The placed Forge special-FX orbs' screen effects follow the CURRENT object set
@@ -5669,13 +5458,9 @@ impl App {
         if objects.is_empty() && self.last_objects.is_empty() {
             return;
         }
-        let mut forge_colors = self
-            .forge_table
-            .as_ref()
-            .map(|c| c.read())
-            .unwrap_or_default();
-        // Merge the OFFLINE .mvar objects' parsed (team, color) so their forge/team
-        // change-colour renders (the live forge_table only has live-injected objects).
+        // The OFFLINE .mvar objects' parsed (team, color) so their forge/team
+        // change-colour renders.
+        let mut forge_colors: std::collections::HashMap<u32, (u8, u8)> = std::collections::HashMap::new();
         forge_colors.extend(self.mvar_colors.iter().map(|(k, v)| (*k, *v)));
         // The dropdown hover preview overrides the selection's colours LAST (transient;
         // ObjMeta / mvar_colors are untouched). maybe_rebuild hashes forge_colors into its signature,
@@ -5683,12 +5468,6 @@ impl App {
         if let Some((_, pv)) = self.hover_preview.as_ref() {
             forge_colors.extend(pv.iter().map(|(k, v)| (*k, *v)));
         }
-        // Full rows (forge_idx, datum, team, color) for the properties panel.
-        self.forge_rows = self
-            .forge_table
-            .as_ref()
-            .map(|c| c.read_full())
-            .unwrap_or_default();
         // Per-datum visual scale for offline objects tagged with the forge "scale"
         // label (X330 spawn_seq). Only non-unity entries are stored.
         // The per-object SCALED flag is inside ObjMeta::scale; the global "Scaled
@@ -5877,7 +5656,6 @@ impl App {
         h = mix(h, self.scenario_objects.len() as u64);
         h = mix(h, self.scenario_spawn_tags.len() as u64);
         h = mix(h, self.show_map_spawns as u64);
-        h = mix(h, self.palette.len() as u64);
         h = mix(h, self.sc_convention as u64);
         h = mix(h, self.obj_globals.scaled as u64 | ((self.obj_globals.shadowcasters as u64) << 1));
         for list in [&self.mvar_objects, &self.local_objects] {
@@ -8467,7 +8245,7 @@ impl App {
     }
 
     /// Delete/Backspace removes the whole selection from the scene (offline mvar + local
-    /// objects, and live objects via the transform queue). Undoable. Returns true if it acted
+    /// objects). Undoable. Returns true if it acted
     /// (so the caller skips the arrow-key edit handler). Ignored while typing or transforming.
     fn handle_delete_key(&mut self, ctx: &egui::Context) -> bool {
         let del = ctx.input(|i| self.keys.pressed(keybinds::Action::Delete, i, &self.phys));
@@ -8515,12 +8293,6 @@ impl App {
             self.mvar_meta.remove(d);
             self.mvar_colors.remove(d);
         }
-        // Live objects (from the game) → forge-remove through the transform queue.
-        if let Some(tq) = &self.transform_queue {
-            for &d in &dd {
-                tq.enqueue_delete(d);
-            }
-        }
         self.selected_set.clear();
         self.selected_datum = None;
         if let Some(s) = self.objscene_mut() {
@@ -8540,7 +8312,7 @@ impl App {
     /// scaled hull touches. Runs only from the explicit menu action / `settle` script verb.
     /// `objects` is the working list (fresh poses for the objects settled earlier in the same
     /// action). Returns the status line; Err = nothing to simulate (no map / no physics model).
-    fn settle_object(&mut self, datum: u32, objects: &mut Vec<hms_ipc::ObjectInfo>) -> Result<String, String> {
+    fn settle_object(&mut self, datum: u32, objects: &mut Vec<crate::objinfo::ObjectInfo>) -> Result<String, String> {
         let outcome = {
             let scene = self.objscene().ok_or_else(|| "no map loaded".to_string())?;
             physics_settle::settle_in_scene(scene, objects, datum, &self.import_tris, &physics_settle::SettleParams::default())?
@@ -8686,15 +8458,14 @@ impl App {
     }
 
     /// Arrow keys / PageUp-PageDown nudge the selection (0.25 wu, Shift = 1 wu), [ and ] yaw it
-    /// (15 deg, Shift = 45 deg). Every OFFLINE selected object (the same set G/R operate on) is
-    /// nudged directly, as one undo step per key press; a live-engine object goes through the
-    /// transform queue. Ignored while a text field has focus or a modal transform is running.
+    /// (15 deg, Shift = 45 deg). Every selected object (the same set G/R operate on) is
+    /// nudged directly, as one undo step per key press. Ignored while a text field has focus or a
+    /// modal transform is running.
     fn handle_selected_edit(&mut self, ctx: &egui::Context) {
-        let Some(datum) = self.selected_datum else { return };
-        if self.xform.is_some() || ctx.memory(|m| m.focused().is_some()) {
+        if self.selected_datum.is_none() || self.xform.is_some() || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        let (mut dx, mut dy, mut dz, mut del) = (0.0f32, 0.0f32, 0.0f32, false);
+        let (mut dx, mut dy, mut dz) = (0.0f32, 0.0f32, 0.0f32);
         let mut ryaw = 0.0f32; // radians, yaw about +Z
         ctx.input(|i| {
             use keybinds::Action as A;
@@ -8711,20 +8482,9 @@ impl App {
             let step = if large { std::f32::consts::FRAC_PI_4 } else { 15.0f32.to_radians() };
             if self.keys.pressed(A::YawPlus, i, ph) { ryaw += step; }
             if self.keys.pressed(A::YawMinus, i, ph) { ryaw -= step; }
-            if self.keys.pressed(A::Delete, i, ph) { del = true; }
         });
 
-        if del {
-            if let Some(tq) = &self.transform_queue {
-                tq.enqueue_delete(datum);
-            }
-            self.selected_set.retain(|&x| x != datum);
-            self.selected_datum = self.selected_set.last().copied();
-            self.apply_selection_highlight();
-            self.status = format!("Deleted object 0x{datum:08X}");
-            return;
-        }
-        // Offline objects first (variant / placed): nudge the whole movable selection.
+        // Nudge the whole movable selection (variant / placed objects).
         let movable = self.movable_datums();
         if !movable.is_empty() && (dx != 0.0 || dy != 0.0 || dz != 0.0 || ryaw != 0.0) {
             self.push_edit_undo();
@@ -8746,47 +8506,6 @@ impl App {
             };
             return;
         }
-        if dx != 0.0 || dy != 0.0 || dz != 0.0 {
-            if let Some(o) = self.last_objects.iter().find(|o| o.datum == datum).cloned() {
-                let np = [o.pos[0] + dx, o.pos[1] + dy, o.pos[2] + dz];
-                if let Some(tq) = &self.transform_queue {
-                    tq.enqueue_translate(datum, np);
-                }
-                self.record_edit(
-                    datum,
-                    Pose { pos: o.pos, fwd: o.fwd, up: o.up },
-                    Pose { pos: np, fwd: o.fwd, up: o.up },
-                );
-                self.status = format!("Moved 0x{datum:08X} -> ({:.1},{:.1},{:.1})", np[0], np[1], np[2]);
-            }
-        }
-        if ryaw != 0.0 {
-            if let Some(o) = self.last_objects.iter().find(|o| o.datum == datum).cloned() {
-                // Rotate the forward/up basis about +Z (yaw).
-                let (s, c) = ryaw.sin_cos();
-                let rot = |v: [f32; 3]| [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]];
-                let fwd = rot(o.fwd);
-                let up = rot(o.up);
-                if let Some(tq) = &self.transform_queue {
-                    tq.enqueue_pose_full(datum, o.pos, fwd, up);
-                }
-                self.record_edit(
-                    datum,
-                    Pose { pos: o.pos, fwd: o.fwd, up: o.up },
-                    Pose { pos: o.pos, fwd, up },
-                );
-                self.status = format!("Rotated 0x{datum:08X} by {:.0}°", ryaw.to_degrees());
-            }
-        }
-    }
-
-    /// Record a reversible pose edit (cap 256), clearing the redo stack.
-    fn record_edit(&mut self, datum: u32, before: Pose, after: Pose) {
-        self.undo_stack.push(PoseEdit { datum, before, after });
-        if self.undo_stack.len() > 256 {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
     }
 
     /// Ctrl+Z / Ctrl+Y (also Ctrl+Shift+Z) - undo / redo. Ignored while a text field
@@ -8809,8 +8528,7 @@ impl App {
         }
     }
 
-    /// Undo one step. OFFLINE edits (move/rotate/duplicate/data-edit) undo via full
-    /// snapshots, preferred over the live-engine pose stack (transform-queue objects).
+    /// Undo one step (move/rotate/duplicate/data-edit) via full snapshots.
     fn do_undo(&mut self) {
         if !self.edit_undo.is_empty() {
             let cur = self.edit_snapshot();
@@ -8819,12 +8537,6 @@ impl App {
             self.restore_edit_snapshot(prev);
             self.status = "Undo".into();
             return;
-        }
-        let Some(tq) = &self.transform_queue else { return };
-        if let Some(e) = self.undo_stack.pop() {
-            tq.enqueue_pose_full(e.datum, e.before.pos, e.before.fwd, e.before.up);
-            self.redo_stack.push(e);
-            self.status = format!("Undo -> 0x{:08X}", e.datum);
         }
     }
 
@@ -8837,12 +8549,6 @@ impl App {
             self.restore_edit_snapshot(next);
             self.status = "Redo".into();
             return;
-        }
-        let Some(tq) = &self.transform_queue else { return };
-        if let Some(e) = self.redo_stack.pop() {
-            tq.enqueue_pose_full(e.datum, e.after.pos, e.after.fwd, e.after.up);
-            self.undo_stack.push(e);
-            self.status = format!("Redo -> 0x{:08X}", e.datum);
         }
     }
 
@@ -9063,33 +8769,6 @@ impl App {
         (self.camera.pos - before).length()
     }
 
-    /// Spawn the selected palette item at a world point via the live forge palette (injected DLL).
-    #[cfg(feature = "injection")]
-    fn spawn_at(&mut self, p: glam::Vec3) {
-        let Some(i) = self.selected_palette else {
-            self.spawn_status = "Select a palette entry first.".into();
-            return;
-        };
-        let Some(e) = self.palette.get(i).cloned() else { return };
-        // Prefer the spawn-WITH-POSE path (object_placement_data_new/object_new/
-        // setpose) so spawns can carry orientation (identity here; a gizmo/preview can
-        // supply fwd/up later). Falls back to the original WorldSpawn ring (position-only,
-        // VariantCommand) when the spawn-pose MMF isn't connected.
-        if let Some(fs) = &self.forge_spawn {
-            let t = fs.queue_spawn_and_pose(
-                e.palette_index, e.entry_within(), e.variant_within(),
-                [p.x, p.y, p.z], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
-                hms_ipc::METHOD_DEFAULT,
-            );
-            self.spawn_status = format!("Spawn+pose {} at ({:.1},{:.1},{:.1}) trig {t}", e.display(), p.x, p.y, p.z);
-        } else if let Some(ws) = &self.world_spawn {
-            let t = ws.queue_spawn_at(e.palette_index, e.entry_within(), e.variant_within(), p.x, p.y, p.z);
-            self.spawn_status = format!("Placed {} at ({:.1},{:.1},{:.1}) trig {t}", e.display(), p.x, p.y, p.z);
-        } else {
-            self.spawn_status = "Forge spawn MMF unavailable (inject into MCC).".into();
-        }
-    }
-
     /// Spawn a palette object as a fully-editable offline object (mvar_objects +
     /// mvar_meta) so subsequent set/rotate/scale/shape commands work on it. Returns its datum.
     fn spawn_palette_object(&mut self, i: usize, pos: glam::Vec3) -> Result<(u32, String), String> {
@@ -9117,7 +8796,7 @@ impl App {
         let variant_sid = self.static_palette_variant.get(i).copied().unwrap_or(0);
         let datum = self.next_dup_datum;
         self.next_dup_datum = self.next_dup_datum.wrapping_add(1);
-        self.mvar_objects.push(hms_ipc::ObjectInfo {
+        self.mvar_objects.push(crate::objinfo::ObjectInfo {
             datum,
             type_sig: 0,
             sig0: 0,
@@ -9507,12 +9186,35 @@ impl App {
                 match field.as_str() {
                     "team" => m.team = script::parse_team(&value)?,
                     "color" => m.color = value.parse::<i32>().map_err(|_| "color must be -1..7")?,
+                    "label" if m.h4.is_none() && !self.h3_active => {
+                        if value.is_empty() || value.eq_ignore_ascii_case("none") {
+                            m.label.clear();
+                            m.label_idx = u16::MAX;
+                        } else {
+                            let labels = &mut self.mvar_labels;
+                            let index = if let Some(i) = labels.iter().position(|x| x == &value) {
+                                i
+                            } else {
+                                if labels.len() >= forge_scale::MAX_LABELS { return Err("label table full".into()); }
+                                labels.push(value.clone());
+                                self.variant_header_dirty = true;
+                                labels.len() - 1
+                            };
+                            m.label_idx = index as u16;
+                            m.label = value.clone();
+                        }
+                    }
                     "label" => { m.label = value.clone(); }
                     // Per-object pseudo-flag overrides (default = re-derive).
                     "scaled" => m.flags.scaled = forge_scale::parse_flag_value(&value)?,
                     "shadow" | "castshadow" | "shadowcaster" => m.flags.shadow = forge_scale::parse_flag_value(&value)?,
                     "damage" | "damagestate" | "damage_state" | "state" => m.flags.damage = forge_scale::parse_damage_value(&value)?,
                     "spawnseq" | "spawn_seq" => m.spawn_seq = value.parse().map_err(|_| "spawnseq must be an int")?,
+                    "scale" if m.h4.is_none() && !self.h3_active => {
+                        let before = self.mvar_labels.len();
+                        m.set_scale(value.parse().map_err(|_| "scale must be a number")?, self.sc_convention, &mut self.mvar_labels)?;
+                        if self.mvar_labels.len() != before { self.variant_header_dirty = true; }
+                    }
                     "scale" => {
                         // via X330: needs the "scale" label, then encode into spawn_seq.
                         m.label = "scale".into();
@@ -9532,12 +9234,20 @@ impl App {
                     // [r,top,bottom]; box=[width,length,top,bottom].
                     "radius" | "width" => m.boundary[0] = wu_to_bval(value.parse().map_err(|_| "need a number")?),
                     "length" => m.boundary[1] = wu_to_bval(value.parse().map_err(|_| "need a number")?),
-                    "top" => m.boundary[2] = wu_to_bval(value.parse().map_err(|_| "need a number")?),
-                    "bottom" => m.boundary[3] = wu_to_bval(value.parse().map_err(|_| "need a number")?),
+                    "top" | "bottom" => {
+                        let slot = crate::reach_properties::height_slot(m.boundary_shape, field == "bottom");
+                        m.boundary[slot] = crate::wu_to_bval(value.parse().map_err(|_| "need a number")?);
+                    }
                     "b0" => m.boundary[0] = value.parse().map_err(|_| "b0 must be 0..2047")?,
                     "b1" => m.boundary[1] = value.parse().map_err(|_| "b1 must be 0..2047")?,
                     "b2" => m.boundary[2] = value.parse().map_err(|_| "b2 must be 0..2047")?,
                     "b3" => m.boundary[3] = value.parse().map_err(|_| "b3 must be 0..2047")?,
+                    other if m.h4.is_none() && !self.h3_active => crate::reach_properties::Properties {
+                        placement: &mut m.placement, clips: &mut m.weapon_clips,
+                        channel: &mut m.tele_channel, passability: &mut m.tele_passability,
+                        location: &mut m.location_name, parent: &mut m.spawn_rel,
+                        cached_type: m.cached_type, slot: m.slot,
+                    }.set(other, &value)?,
                     other => return Err(format!("unknown field '{other}'")),
                 }
                 // Push colour to the live render map when team/color changed.
@@ -9571,7 +9281,16 @@ impl App {
                         }
                         return Ok("camera spawn: no spawn / starting location / soft ceiling / bounds source".into());
                     }
-                    CameraCmd::Frame => self.frame_on_player(),
+                    CameraCmd::Frame => {
+                        // The selection if there is one, else the placed objects' centroid.
+                        if self.selected_datum.is_some() {
+                            self.frame_selected();
+                        } else if !self.last_objects.is_empty() {
+                            let n = self.last_objects.len() as f32;
+                            let c = self.last_objects.iter().fold(glam::Vec3::ZERO, |a, o| a + glam::Vec3::from(o.pos)) / n;
+                            self.frame_on_point(c);
+                        }
+                    }
                     CameraCmd::Get => {
                         return Ok(format!(
                             "camera pos {:.2} {:.2} {:.2}  yaw {:.1}°  pitch {:.1}°  fly {:.1}",
@@ -9631,16 +9350,13 @@ impl App {
                 let f = filter.unwrap_or_default().to_lowercase();
                 let mut s = String::new();
                 let mut n = 0;
-                for (i, (_, name)) in self.static_palette.iter().enumerate() {
+                for (i, (tag, name)) in self.static_palette.iter().enumerate() {
                     if !f.is_empty() && !name.to_lowercase().contains(&f) {
                         continue;
                     }
-                    s.push_str(&format!("  #{i}  {name}\n"));
+                    let size = self.scene_ctl.as_ref().map(|sc| sc.palette_size(sc.resolve_object_mode(*tag))).unwrap_or_default();
+                    s.push_str(&format!("  #{i}  {name}  {size}\n"));
                     n += 1;
-                    if n >= 200 {
-                        s.push_str("  … (truncated)\n");
-                        break;
-                    }
                 }
                 Ok(format!("{n} palette objects:\n{s}"))
             }
@@ -11524,25 +11240,19 @@ impl App {
                 m.weapon_clips, m.tele_channel, m.tele_passability, m.location_name
             ));
             s.push_str(&format!("  {}\n", obj_flags_line(datum, m, &self.obj_globals, self.sc_convention)));
+            if m.h4.is_none() { s.push_str(&format!("  slot={} parent={}\n", m.slot, m.spawn_rel)); }
             s.push_str(&self.h4_dump_lines(m)); // (empty for a Reach object)
         }
         s
     }
 
     /// Unified placement for the editor tools: when a static-palette object is
-    /// selected, place it LOCALLY so it renders with or without a live game;
-    /// otherwise (injection build) fall back to the live forge-MMF palette path.
+    /// selected, place it LOCALLY; otherwise say what to do.
     fn place_dispatch(&mut self, p: glam::Vec3) {
         if self.selected_static_pal.is_some() {
             self.place_local_at(p);
             return;
         }
-        #[cfg(feature = "injection")]
-        if self.selected_palette.is_some() {
-            self.spawn_at(p);
-            return;
-        }
-        // Offline there is no live palette to fall back to -- say what to do.
         self.spawn_status = "Pick an item in the Palette list first (then click in the viewport).".into();
     }
 
@@ -11630,10 +11340,6 @@ impl App {
             flags: Default::default(),
             h4: None,
         });
-        // Also queue it on the live forge MMF if a game is attached (injection build only).
-        if let Some(ws) = &self.world_spawn {
-            let _ = ws.queue_spawn_at(0, 0, 0, p.x, p.y, p.z);
-        }
         self.spawn_status = format!("Placed '{name}' at ({:.1},{:.1},{:.1})", p.x, p.y, p.z);
     }
 
@@ -11776,6 +11482,11 @@ impl App {
         self.selected_datum = None;
         self.mvar_colors.clear();
         self.mvar_meta.clear();
+        // The previous variant's undisplayable objects belong to THAT file: left here, they would
+        // be written into the new one.
+        self.mvar_src.clear();
+        self.mvar_unresolved.clear();
+        self.mvar_unresolved_objs.clear();
         self.mvar_labels = v.labels.clone();
         self.seed_variant_globals(v.globals.clone()); // the template's globals
         self.variant_title = "New variant".into();
@@ -11972,8 +11683,8 @@ impl App {
 /// resolvable palette entry.
 fn build_save_list(
     src: &std::collections::HashMap<u32, mvar::PlacedObject>,
-    live: &[hms_ipc::ObjectInfo],
-    extra: &[hms_ipc::ObjectInfo],
+    live: &[crate::objinfo::ObjectInfo],
+    extra: &[crate::objinfo::ObjectInfo],
     unresolved_objs: &[mvar::PlacedObject],
     meta: &std::collections::HashMap<u32, ObjMeta>,
     colors: &std::collections::HashMap<u32, (u8, u8)>,
@@ -12045,40 +11756,47 @@ fn build_save_list(
             po.label_idx = m.label_idx;
             po.spawn_rel = m.spawn_rel;
             po.cached_type = m.cached_type;
+            po.boundary_shape = m.boundary_shape;
+            po.boundary = m.boundary;
+            po.weapon_clips = m.weapon_clips;
+            po.tele_channel = m.tele_channel;
+            po.tele_passability = m.tele_passability;
+            po.location_name = m.location_name;
         }
         new_index_of.insert(o.datum, list.len());
         list.push(po);
     }
 
-    // Objects HMS cannot display: carried through untouched.
+    // A parent is stored as the parent's SLOT in the file. Slots have holes (deleting an object in
+    // the game leaves its slot empty), so an object's slot is NOT its position in the object list:
+    // key the remap on the slot each source record was read from.
+    let mut slot_to_new: std::collections::HashMap<i32, i32> = new_index_of
+        .iter()
+        .filter_map(|(d, ni)| src.get(d).map(|t| (t.slot as i32, *ni as i32)))
+        .collect();
+
+    // Objects HMS cannot display: carried through untouched (and still valid as parents).
     for u in unresolved_objs {
+        slot_to_new.insert(u.slot as i32, list.len() as i32);
         list.push(u.clone());
     }
 
-    // A parent is stored as a SLOT INDEX, so it must be remapped to where that
-    // parent actually ended up. A child whose parent is gone is ORPHANED rather than left pointing
-    // at whatever now occupies that index.
-    let old_index_to_new: std::collections::HashMap<i32, i32> = new_index_of
-        .iter()
-        .filter_map(|(d, ni)| {
-            (*d >= 0xD000_0000 && *d < 0xD100_0000).then(|| ((*d - 0xD000_0000) as i32, *ni as i32))
-        })
-        .collect();
-    // How many slots the SOURCE had, so "the parent was deleted" can be told apart from "this
-    // value was never a slot index". A couple of shipped variants store parents like 754, past the
-    // 651 slots; a save must not invent meaning for those, so they are left exactly as found.
-    let src_len = src
-        .keys()
-        .filter(|d| **d >= 0xD000_0000 && **d < 0xD100_0000)
-        .map(|d| (d - 0xD000_0000) as i32 + 1)
-        .max()
-        .unwrap_or(0);
+    // Point every child at where its parent ended up. A child whose parent was deleted is ORPHANED
+    // rather than left pointing at whatever now occupies that slot. Some files hold links that never
+    // had a parent (an already empty slot, or values like 754, past the 651 slots): those are left
+    // exactly as found, unless this save puts an unrelated object in that slot.
+    let src_slots: std::collections::HashSet<i32> = src.values().map(|t| t.slot as i32).collect();
+    let written = list.len() as i32;
     for po in list.iter_mut() {
         let sr = po.spawn_rel;
-        if sr < 0 || sr >= src_len {
-            continue; // no parent, or not a slot index we can reason about
+        if sr < 0 {
+            continue;
         }
-        po.spawn_rel = old_index_to_new.get(&sr).copied().unwrap_or(-1); // parent deleted -> orphan
+        po.spawn_rel = match slot_to_new.get(&sr) {
+            Some(n) => *n,
+            None if src_slots.contains(&sr) || sr < written => -1,
+            None => sr,
+        };
     }
     (list, unsaveable)
 }
@@ -12918,9 +12636,6 @@ impl App {
         if !self.map_status.is_empty() {
             ui.monospace(format!("map: {}", self.map_status));
         }
-        if !self.forge_diag.is_empty() {
-            ui.monospace(format!("variant: {}", self.forge_diag));
-        }
         ui.monospace(format!(
             "objects: {} variant, {} placed, {} unresolved slots, {} palette entries",
             self.mvar_objects.len(),
@@ -12931,9 +12646,6 @@ impl App {
         if let Some(datum) = self.selected_datum {
             ui.separator();
             ui.monospace(format!("selected datum 0x{datum:08X}  ({} in selection)", self.selected_set.len()));
-            if let Some((idx, _, _, _)) = self.forge_rows.iter().find(|(_, d, _, _)| *d == datum) {
-                ui.monospace(format!("forge index {idx}"));
-            }
             if let Some(o) = self.last_objects.iter().find(|o| o.datum == datum) {
                 ui.monospace(format!(
                     "pos ({:.2}, {:.2}, {:.2})  mode tag 0x{:08X}  object tag 0x{:08X}",
@@ -13477,6 +13189,9 @@ impl App {
     /// `.mvar` under the app's own data folder and handing that to the ordinary variant loader —
     /// the same code path, and the same byte-exact encoder, that `File > Open .mvar` uses.
     fn open_film(&mut self, path: std::path::PathBuf) {
+        if !film::is_in_progress(&path) {
+            film_vss::release(); // #film-vss  a finished film needs no snapshot
+        }
         match film::open_header(&path) {
             Ok(f) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -13497,9 +13212,11 @@ impl App {
                 // not immediately re-decode what was just decoded.
                 self.film_follow_len = self.film_path.as_ref().and_then(|p| film_reader::len_of(p).ok()).unwrap_or(0);
                 self.film_follow_handle = None;
+                self.film_follow_snapshot = false;
+                self.film_admin_offer = None;
                 self.film_follow_next = None;
                 self.film_follow_rx = None;
-                self.film_follow_note = String::new();
+                self.film_follow_note = if film_vss::snapshot_active() { format!("reading through a shadow copy ({})", film_vss::LABEL) } else { String::new() };
                 self.film_browser_recent.retain(|p| Some(p.as_path()) != self.film_path.as_deref().and_then(|p| p.parent()));
                 if let Some(d) = self.film_path.as_ref().and_then(|p| p.parent()) {
                     self.film_browser_recent.insert(0, d.to_path_buf());
@@ -13516,6 +13233,8 @@ impl App {
             Err(e) => {
                 self.spawn_status = format!("Not a Reach saved film: {e}");
                 self.film_status = self.spawn_status.clone();
+                // #film-vss  locked by MCC, and administrator rights would get past it
+                self.film_admin_offer = e.to_string().contains(film_vss::NEEDS_ADMIN).then(|| path.clone());
             }
         }
     }
@@ -13832,6 +13551,9 @@ impl App {
     /// error) in the Theater panel and the log instead of silently doing nothing, and MCC's
     /// finalise rename `.temp -> .mov` switches the followed path to the finished file.
     fn film_follow_poll_len(&mut self, path: &std::path::Path) -> Option<u64> {
+        if self.film_follow_snapshot {
+            return self.film_follow_snapshot_len(path);
+        }
         if self.film_follow_handle.as_ref().map_or(true, |(p, _)| p != path) {
             match film_reader::open_with_retry(path, &film_reader::Retry::QUICK) {
                 Ok(f) => {
@@ -13840,6 +13562,13 @@ impl App {
                 }
                 Err(e) => {
                     e.log(path);
+                    // #film-vss  elevated and MCC has it locked: follow through snapshots instead
+                    // (taken on the decode worker, never on this thread)
+                    if film_vss::plan(film::is_in_progress(path), e.sharing_violation, film_vss::elevated()) == film_vss::Plan::Snapshot {
+                        self.film_follow_snapshot = true;
+                        self.film_follow_handle = None;
+                        return self.film_follow_snapshot_len(path);
+                    }
                     self.film_follow_note = e.to_string();
                     self.film_follow_handle = None;
                     return None;
@@ -13871,6 +13600,44 @@ impl App {
         Some(len)
     }
 
+    /// #film-vss  [`Self::film_follow_poll_len`] for a `.temp` that is only readable through
+    /// snapshots. A snapshot's length is unknown until one is read, so growth is "claimed" whenever
+    /// the snapshot is due for a refresh (the decode worker then takes it); the finalise rename
+    /// and the lock going away are handled here.
+    fn film_follow_snapshot_len(&mut self, path: &std::path::Path) -> Option<u64> {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !path.exists() {
+            let head = film_vss::open_snapshot(path).ok().and_then(|f| film_reader::read_range(&f, 0, film_reader::VERIFY_PREFIX).ok()).unwrap_or_default();
+            self.film_follow_snapshot = false;
+            let found = film_reader::find_finalised(path, &head, film::same_recording, &film::film_search_dirs());
+            film_vss::release();
+            return match found {
+                Some(mov) => {
+                    let n = mov.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    film_reader::log_diag(&format!("handover name={name} -> {n} (from snapshot)"));
+                    self.film_follow_note = format!("the recording was finalised as {n}; showing the finished film");
+                    let len = film_reader::len_of(&mov).ok();
+                    self.film_path = Some(mov);
+                    len
+                }
+                None => {
+                    film_reader::log_diag("vanished: the followed .temp disappeared and no finished film was found");
+                    self.film_follow_note = "the live recording file disappeared (MCC moved or deleted it); showing what was read".into();
+                    self.film_follow_len = u64::MAX; // stop following
+                    None
+                }
+            };
+        }
+        if film_reader::open_shared(path).is_ok() {
+            film_reader::log_diag(&format!("snapshot name={name} the lock is gone; reading the live file"));
+            self.film_follow_snapshot = false;
+            film_vss::release();
+            return self.film_follow_poll_len(path);
+        }
+        self.film_follow_note = format!("following the live recording ({})", film_vss::LABEL);
+        Some(if film_vss::snapshot_due() { self.film_follow_len.saturating_add(1) } else { self.film_follow_len })
+    }
+
     /// #film-live  Re-decode an in-progress recording as it grows, keeping the view where it is.
     ///
     /// MCC writes the match being played to a `.temp` in its autosave folder. That file is the
@@ -13896,9 +13663,10 @@ impl App {
                     }
                     self.film_follow_rx = None;
                     self.film_follow_note = format!(
-                        "following the live recording: {} -> {} s",
+                        "following the live recording: {} -> {} s{}",
                         before / film_play::TICK_HZ as u32,
-                        after / film_play::TICK_HZ as u32
+                        after / film_play::TICK_HZ as u32,
+                        if film_vss::snapshot_active() { format!(" ({})", film_vss::LABEL) } else { String::new() }
                     );
                     // The stats and the roster are folded from the index, so they are stale now.
                     self.film_compute_stats();
@@ -16025,8 +15793,8 @@ impl App {
             // Edit menu = the selection verbs that also have hotkeys, so they are
             // discoverable without the hotkey window.
             ui.menu_button("Edit", |ui| {
-                let can_undo = !self.edit_undo.is_empty() || !self.undo_stack.is_empty();
-                let can_redo = !self.edit_redo.is_empty() || !self.redo_stack.is_empty();
+                let can_undo = !self.edit_undo.is_empty();
+                let can_redo = !self.edit_redo.is_empty();
                 if ui.add_enabled(can_undo, egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() {
                     self.do_undo();
                     ui.close_menu();
@@ -16752,14 +16520,6 @@ impl App {
             scene.start_background_predecode(&tags);
         }
         let build_ms = t0.elapsed().as_millis();
-        // Opening a variant also refreshes the master palette. Re-reading the live palette MMF
-        // costs nothing when it is absent (offline builds just keep an empty list).
-        if self.palette_client.is_none() {
-            self.palette_client = ForgePaletteClient::open().ok();
-        }
-        if let Some(c) = &self.palette_client {
-            self.palette = c.read();
-        }
         self.mvar_objects = out;
         self.mvar_colors = colors; // team/object change-colour for the offline objects
         self.mvar_meta = meta; // full parsed object data for the properties panel
@@ -17124,19 +16884,6 @@ impl App {
         self.spawn_status = format!("Placed {n} along line.");
     }
 
-    /// Teleport the player to a world point via the transform queue, using the
-    /// player's real datum from the pose snapshot (first entry).
-    #[cfg(feature = "injection")]
-    fn teleport_player_to(&mut self, p: glam::Vec3) {
-        match (self.pose_client.as_ref().and_then(|c| c.first()), &self.transform_queue) {
-            (Some((datum, _)), Some(tq)) => {
-                tq.enqueue_translate(datum, [p.x, p.y, p.z]);
-                self.status = format!("Teleported player -> ({:.1},{:.1},{:.1})", p.x, p.y, p.z);
-            }
-            _ => self.status = NO_PLAYER_POSE.into(),
-        }
-    }
-
     /// Fly the camera to a world point: stand 8 wu back / 4 wu up, looking at it (light-bake "Camera" /
     /// "Move here" follow).
     fn frame_on_point(&mut self, target: glam::Vec3) {
@@ -17147,22 +16894,6 @@ impl App {
             self.camera.pitch = d.z.clamp(-1.0, 1.0).asin();
         }
         self.status = format!("Camera at ({:.1},{:.1},{:.1}) looking at ({:.1},{:.1},{:.1})", self.camera.pos.x, self.camera.pos.y, self.camera.pos.z, target.x, target.y, target.z);
-    }
-
-    /// Move the camera to look at the player (first pose-snapshot entry).
-    fn frame_on_player(&mut self) {
-        if let Some((_, p)) = self.pose_client.as_ref().and_then(|c| c.first()) {
-            let target = glam::Vec3::from(p);
-            self.camera.pos = target + glam::Vec3::new(-6.0, -6.0, 3.0);
-            let d = (target - self.camera.pos).normalize_or_zero();
-            if d.length_squared() > 1e-6 {
-                self.camera.yaw = d.y.atan2(d.x);
-                self.camera.pitch = d.z.clamp(-1.0, 1.0).asin();
-            }
-            self.status = format!("Framed on player ({:.1},{:.1},{:.1})", p[0], p[1], p[2]);
-        } else {
-            self.status = NO_PLAYER_POSE.into();
-        }
     }
 
 }
@@ -18575,91 +18306,6 @@ impl App {
         };
     }
 
-    /// True once the injected DLL is publishing its shared state (MapInfo MMF).
-    #[cfg(feature = "injection")]
-    fn dll_connected(&self) -> bool {
-        self.map_info.is_some()
-    }
-
-    /// Lazily (re)open the read-only consumer MMFs — they only exist once the DLL
-    /// is injected, so we retry each frame until they connect.
-    fn ensure_clients(&mut self) {
-        // #gfx-perf: each `open()` below is an OS call to open a named shared-memory object, and
-        // on the normal offline run ALL SEVEN fail every single frame. Retry at 2 Hz instead —
-        // the same cadence `auto_attach` already uses, and far faster than a human can start MCC.
-        if !self.noopt {
-            let now = std::time::Instant::now();
-            if let Some(t) = self.ipc_retry_at {
-                if now < t {
-                    return;
-                }
-            }
-            self.ipc_retry_at = Some(now + std::time::Duration::from_millis(500));
-        }
-        if self.map_info.is_none() {
-            self.map_info = hms_ipc::MapInfoClient::open().ok();
-        }
-        if self.pose_client.is_none() {
-            self.pose_client = hms_ipc::PoseSnapshotClient::open().ok();
-        }
-        if self.objtable.is_none() {
-            self.objtable = ObjectTableClient::open().ok();
-        }
-        if self.forge_table.is_none() {
-            self.forge_table = ForgeObjectTableClient::open().ok();
-        }
-        if self.palette_client.is_none() {
-            self.palette_client = ForgePaletteClient::open().ok();
-            // First time the palette connects, pull it immediately.
-            if let Some(c) = &self.palette_client {
-                self.palette = c.read();
-            }
-        }
-        if self.forge_spawn.is_none() {
-            self.forge_spawn = hms_ipc::ForgeSpawnClient::open().ok();
-        }
-        if self.forge_edit.is_none() {
-            self.forge_edit = hms_ipc::ForgeObjectEditClient::open().ok();
-        }
-    }
-
-    /// Auto-attach: if MCC is running and the DLL isn't publishing yet, inject it
-    /// (retry every few seconds). Removes the need to click Attach every launch.
-    /// No-op stub when the `injection` feature is off (offline release build).
-    #[cfg(not(feature = "injection"))]
-    fn auto_attach(&mut self) {}
-
-    #[cfg(feature = "injection")]
-    fn auto_attach(&mut self) {
-        let now = std::time::Instant::now();
-        let due = self
-            .attach_timer
-            .map(|t| now.duration_since(t).as_secs_f32() >= 3.0)
-            .unwrap_or(true);
-        if !due {
-            return;
-        }
-        self.attach_timer = Some(now);
-        // Refresh the cached "is MCC running" for the status ladder.
-        let pid = hms_inject::find_process_by_name(hms_inject::MCC_PROCESS);
-        self.mcc_running = pid.is_some();
-        if self.dll_connected() || !self.dll_path.exists() {
-            return;
-        }
-        if let Some(pid) = pid {
-            // Inject on a background thread — CreateRemoteThread + wait blocks
-            // until the DLL's DllMain returns, and doing that on the UI thread on
-            // the first frame froze the window before it was ever shown.
-            let dll = self.dll_path.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = hms_inject::inject(pid, &dll) {
-                    log::warn!("auto-inject failed: {e}");
-                }
-            });
-            self.status = format!("Attaching to {} (pid {pid})…", hms_inject::MCC_PROCESS);
-        }
-    }
-
     /// Rebuild the line overlay: trigger volumes + selected-object collision hull.
     fn rebuild_overlays(&mut self) {
         let mut segs: Vec<([f32; 3], [f32; 3], [f32; 3])> = Vec::new();
@@ -19052,11 +18698,7 @@ impl App {
 
     /// The project record for the current session (map, camera, placed objects).
     fn build_project_record(&mut self) -> project::Project {
-        let colors: std::collections::HashMap<u32, (u8, u8)> = self
-            .forge_rows
-            .iter()
-            .map(|(_, d, t, c)| (*d, (*t, *c)))
-            .collect();
+        let colors: std::collections::HashMap<u32, (u8, u8)> = std::collections::HashMap::new();
         let objects = self
             .last_objects
             .iter()
@@ -19397,6 +19039,11 @@ impl eframe::App for App {
     /// begin_pass hit-tests it -- the same path a physical mouse takes (hover, click, popup open).
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.drive_sim_pointer(raw);
+    }
+
+    /// #film-vss  never leave a shadow-copy snapshot behind.
+    fn on_exit(&mut self) {
+        film_vss::release();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -19823,10 +19470,6 @@ impl eframe::App for App {
             }
             self.last_frame_at = Some(now);
         }
-        // Auto-attach to a running MCC + connect the DLL's shared buffers, so the
-        // user never has to attach/inject manually.
-        self.auto_attach();
-        self.ensure_clients();
         if ctx.input(|i| self.keys.pressed(keybinds::Action::Screenshot, i, &self.phys)) {
             self.screenshot();
         }
@@ -19933,9 +19576,6 @@ impl eframe::App for App {
                 }
                 log::info!("map FULLY ready (geometry + objects) in {total:.2}s");
             }
-        }
-        if self.follow_player {
-            self.frame_on_player();
         }
         // #play  TEST MODE owns the keyboard, and this is not a nicety: the player's keys OVERLAP
         // the editor's. Sprint is Shift and strafe-right is D, and `Shift+D` is **Duplicate** —
@@ -20352,20 +19992,6 @@ impl eframe::App for App {
                     });
                 });
             }
-            // Live-game player tracking (injection build only).
-            #[cfg(feature = "injection")]
-            {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Frame on player").clicked() {
-                        self.frame_on_player();
-                    }
-                    ui.checkbox(&mut self.follow_player, "Follow");
-                });
-                if ui.button("TP player -> camera").clicked() {
-                    self.teleport_player_to(self.camera.pos);
-                }
-            }
           }); // end left-panel ScrollArea
         });
         } // end `if !hide_editor`
@@ -20402,7 +20028,6 @@ impl eframe::App for App {
         // hide rule keys on this, not on the entry, so crossing the padding between rows never flickers.
         let mut hovered_popup: Option<color_hover::Popup> = None;
         if let Some(datum) = self.selected_datum {
-            let row = self.forge_rows.iter().find(|(_, d, _, _)| *d == datum).copied();
             // Sync edit buffers when the selection changes.
             if self.props_for != Some(datum) {
                 self.props_for = Some(datum);
@@ -20416,10 +20041,6 @@ impl eframe::App for App {
                     .filter(|&t| t != 0 && t != 0xFFFF_FFFF)
                     .and_then(|t| self.scene_ctl.as_ref().and_then(|s| s.object_material(t)));
                 self.prop_snapshotted_for = None; // new selection -> next edit starts a new undo step
-                if let Some((_, _, t, c)) = row {
-                    self.edit_team = t;
-                    self.edit_color = c;
-                }
             }
             // The properties panel is a FLOATING window anchored top-right, draggable +
             // resizable: it overlays the viewport instead of resizing it (a SidePanel would
@@ -21123,7 +20744,7 @@ impl eframe::App for App {
                 }
                 if !self.mvar_meta.contains_key(&datum) {
                     // An object with no editable record (a scenario piece the viewer renders but
-                    // the variant does not own, or a live-engine object in the injection build).
+                    // the variant does not own,).
                     // Say WHAT the map object is (tag path / class / tag id / placement), read-only.
                     let is_scnr = self.scenario_objects.iter().any(|o| o.datum == datum);
                     // #4: an IMPORTED MODEL is selected. It is not a variant object and never will
@@ -21155,66 +20776,6 @@ impl eframe::App for App {
                     // An imported model has no obje/mode tag to report.
                     if extimport::datum_index(datum).is_none() {
                         self.identity_rows_ui(ui, datum, true);
-                    }
-                }
-                // The live-engine editors (Team/Color combos + "Apply team/color", "Apply (live)"
-                // scale, "Set persistent (X330)", "Prevent GC (pin)") only work with the injected
-                // DLL, so they exist in the injection build only; the forge record above edits
-                // team / colour / scale (spawn seq) offline.
-                #[cfg(feature = "injection")]
-                {
-                    let idx = row.map(|(i, _, _, _)| i);
-                    ui.separator();
-                    let names = ["0", "1", "2", "3", "4", "5", "6", "7", "Neutral(8)"];
-                    egui::ComboBox::from_label("Team (live)")
-                        .selected_text(names.get(self.edit_team as usize).copied().unwrap_or("?"))
-                        .show_ui(ui, |ui| {
-                            for t in 0u8..=8 {
-                                ui.selectable_value(&mut self.edit_team, t, names[t as usize]);
-                            }
-                        });
-                    egui::ComboBox::from_label("Color (live)")
-                        .selected_text(names.get(self.edit_color as usize).copied().unwrap_or("?"))
-                        .show_ui(ui, |ui| {
-                            for c in 0u8..=8 {
-                                ui.selectable_value(&mut self.edit_color, c, names[c as usize]);
-                            }
-                        });
-                    ui.add(egui::Slider::new(&mut self.edit_scale, 0.1..=10.0).text("scale (live)"));
-                    if ui.button("Apply (live)").on_hover_text("Object_SetScale — live engine resize").clicked() {
-                        if let (Some(i), Some(fe)) = (idx, &self.forge_edit) {
-                            fe.set_scale(i, datum, self.edit_scale);
-                            self.status = format!("Scaled 0x{datum:08X} x{:.2}", self.edit_scale);
-                        }
-                    }
-                    if ui.button("Set persistent (X330)").on_hover_text("Encode scale into spawnSequence (saved in the variant)").clicked() {
-                        if let (Some(i), Some(fe)) = (idx, &self.forge_edit) {
-                            let (seq, actual) = forge_scale::object_scale_to_seq(self.edit_scale);
-                            fe.set_spawn_seq(i, datum, seq);
-                            self.status = format!("Persistent scale seq {seq} (~x{actual:.2})");
-                        }
-                    }
-                    if ui.button("Apply team/color (live)").clicked() {
-                        match (idx, &self.forge_edit) {
-                            (Some(i), Some(fe)) => {
-                                fe.set_team_color(i, datum, self.edit_team, self.edit_color);
-                                self.status = format!("Set team {} color {} on 0x{datum:08X}", self.edit_team, self.edit_color);
-                            }
-                            _ => self.status = "Edit unavailable (inject into MCC first).".into(),
-                        }
-                    }
-                    // Explicit anti-GC. Any ForgeObjectEdit commit runs the DLL's
-                    // StampAntiGarbageCollection (sets s_object_data+0x143 bit0), so re-applying
-                    // the current team/color pins the object against the ~30s monitor despawn.
-                    if ui.button("Prevent GC (pin)").on_hover_text(
-                        "Re-commit to run the engine's anti-garbage-collection stamp on this object",
-                    ).clicked() {
-                        if let (Some(i), Some(fe)) = (idx, &self.forge_edit) {
-                            fe.set_team_color(i, datum, self.edit_team, self.edit_color);
-                            self.status = format!("Pinned 0x{datum:08X} against GC");
-                        } else {
-                            self.status = "Pin unavailable (inject into MCC first).".into();
-                        }
                     }
                 }
                 ui.separator();
@@ -21309,6 +20870,21 @@ impl eframe::App for App {
                         "Ready"
                     };
                     ui.label(s);
+                    // #film-vss  MCC holds the recording open; administrator rights can read it
+                    // through a shadow copy. Nothing is elevated unless this is clicked.
+                    if let Some(film) = self.film_admin_offer.clone() {
+                        if ui.button("Relaunch as administrator").on_hover_text("MCC has this recording open, so it cannot be read directly. Windows will ask for permission, then HMS restarts with administrator rights and reopens this film from a snapshot of the drive (the snapshot is deleted afterwards).").clicked() {
+                            match film_vss::relaunch_as_admin(&film) {
+                                Ok(()) => {
+                                    self.spawn_status = "Restarting with administrator rights to open this film...".into();
+                                    self.film_admin_offer = None;
+                                    // The elevated copy replaces this window; two HMS windows is never wanted.
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                Err(e) => self.spawn_status = format!("Could not relaunch as administrator: {e}"),
+                            }
+                        }
+                    }
                 }
                 // Forge object budget counter (placed / max), right-aligned. A Reach map variant
                 // has 651 object SLOTS (the real ceiling, not the 650 the Forge menu shows), and a
@@ -21637,7 +21213,7 @@ impl eframe::App for App {
         // scene moving. The throttle drops that to 4 Hz — but ONLY when the scene has no animated
         // content at all (`has_animated_content`, a deliberate superset: water, foliage,
         // particles, flares, holograms, blend lanes, probe GI), nothing is loading or rebuilding,
-        // no live game is attached, the exposure has converged and the user has not touched
+        // the exposure has converged and the user has not touched
         // anything for ¾ of a second. It is a floor, not a stop, so even if that predicate were
         // ever wrong the worst case is a slow animation, never a frozen viewport.
         {
@@ -21649,7 +21225,6 @@ impl eframe::App for App {
             let busy = self.load_rx.is_some()
                 || self.settle_pending
                 || self.objscene().map(|s| s.rebuild_pending()).unwrap_or(false)
-                || self.objtable.is_some()
                 || self.placing.is_some()
                 || self.autoshot_frames > 0
                 || self.bench.is_some()
@@ -23308,8 +22883,8 @@ mod save_stress {
     use super::*;
     use std::collections::{HashMap, HashSet};
 
-    fn obj(datum: u32, pos: [f32; 3], fwd: [f32; 3], up: [f32; 3], tag: u32) -> hms_ipc::ObjectInfo {
-        let mut o: hms_ipc::ObjectInfo = unsafe { std::mem::zeroed() };
+    fn obj(datum: u32, pos: [f32; 3], fwd: [f32; 3], up: [f32; 3], tag: u32) -> crate::objinfo::ObjectInfo {
+        let mut o: crate::objinfo::ObjectInfo = unsafe { std::mem::zeroed() };
         o.datum = datum;
         o.pos = pos;
         o.fwd = fwd;
@@ -23318,10 +22893,23 @@ mod save_stress {
         o
     }
 
+    #[test]
+    fn reach_properties_reach_save_records() {
+        let live = [obj(7, [0.;3], [1.,0.,0.], [0.,0.,1.], 1)];
+        let meta = HashMap::from([(7, ObjMeta {
+            folder: 3, item: 0, cached_type: 1, placement: 0xcc, weapon_clips: 5,
+            boundary_shape: 3, boundary: [12, 34, 56, 78], ..Default::default()
+        })]);
+        let (list, skipped) = build_save_list(&HashMap::new(), &live, &[], &[], &meta, &HashMap::new(), |_| None);
+        assert_eq!(skipped, 0);
+        assert_eq!((list[0].placement, list[0].weapon_clips), (0xcc, 5));
+        assert_eq!((list[0].boundary_shape, list[0].boundary), (3, [12, 34, 56, 78]));
+    }
+
     /// An editor session over one variant file: the live objects + their per-object records.
     struct Session {
         path: std::path::PathBuf,
-        live: Vec<hms_ipc::ObjectInfo>,
+        live: Vec<crate::objinfo::ObjectInfo>,
         meta: HashMap<u32, ObjMeta>,
         colors: HashMap<u32, (u8, u8)>,
         next_add: u32,
@@ -23349,6 +22937,8 @@ mod save_stress {
                     team: o.team, color: o.color, cached_type: o.cached_type,
                     spawn_seq: o.spawn_seq, respawn: o.respawn, label_idx: o.label_idx,
                     placement: o.placement, spawn_rel: o.spawn_rel,
+                    boundary: o.boundary, boundary_shape: o.boundary_shape, weapon_clips: o.weapon_clips,
+                    tele_channel: o.tele_channel, tele_passability: o.tele_passability, location_name: o.location_name,
                     ..Default::default()
                 });
                 colors.insert(d, (o.team, if o.color < 0 { 0xFF } else { o.color as u8 }));
@@ -23586,7 +23176,8 @@ mod save_stress {
             let n = v.objects.iter().filter(|o| o.spawn_rel >= 0).count();
             if n > 0 {
                 let max = v.objects.iter().map(|o| o.spawn_rel).max().unwrap_or(-1);
-                eprintln!("{:>4} parented / {:>4} objs  max_parent_slot={max}  {}",
+                let gaps = v.objects.iter().enumerate().any(|(i, o)| o.slot as usize != i);
+                eprintln!("{:>4} parented / {:>4} objs  max_parent_slot={max} empty_slots={gaps}  {}",
                     n, v.objects.len(), src.file_name().unwrap().to_string_lossy());
             }
         }
@@ -23860,7 +23451,7 @@ mod save_stress {
         // child at index 10 is parented to the object at slot 6
         let (child, parent) = (10usize, 6usize);
         let parent_pos = v0.objects[parent].pos;
-        s.meta.get_mut(&(0xD000_0000 + child as u32)).unwrap().spawn_rel = parent as i32;
+        s.meta.get_mut(&(0xD000_0000 + child as u32)).unwrap().spawn_rel = v0.objects[parent].slot as i32;
 
         // delete TWO objects before the parent -> the parent shifts down by 2
         s.delete_at(0);
@@ -23885,6 +23476,36 @@ mod save_stress {
         let disk2 = mvar::parse_variant(&work).unwrap().objects;
         assert_eq!(disk2[new_child - 1].spawn_rel, -1,
             "child kept a parent link after its parent was deleted — it would attach to a stranger");
+    }
+
+    /// The game leaves a deleted object's slot EMPTY, so a parent's slot number is not its position
+    /// in the object list. A save (which packs the slots) must follow the slot.
+    #[test]
+    fn parent_links_survive_empty_slots() {
+        let rec = |slot: u16, x: f32, parent: i32| {
+            let mut o = mvar::new_placed_object(1, 0, [x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], mvar::TEAM_NEUTRAL, -1);
+            o.slot = slot;
+            o.spawn_rel = parent;
+            o
+        };
+        // Slots 1-4 are empty; slot 9 cannot be displayed. Parents are given as slots.
+        let recs = [rec(0, 0.0, -1), rec(5, 5.0, -1), rec(7, 7.0, 5), rec(8, 8.0, 9), rec(10, 10.0, 754)];
+        let hidden = rec(9, 9.0, 5);
+        let info = |i: usize, o: &mvar::PlacedObject| crate::objinfo::ObjectInfo {
+            datum: 0xD000_0000 + i as u32, type_sig: 0, sig0: 0, sig1: 0, pos: o.pos, health: 1.0, shield: 1.0,
+            mode_tag: 1, fwd: o.fwd, up: o.up, attached: [0; 8], primary_tag: 1, variant_name_sid: 0,
+        };
+        let src: HashMap<u32, mvar::PlacedObject> = recs.iter().enumerate().map(|(i, o)| (0xD000_0000 + i as u32, o.clone())).collect();
+        let live: Vec<crate::objinfo::ObjectInfo> = recs.iter().enumerate().map(|(i, o)| info(i, o)).collect();
+        let (list, _) = build_save_list(&src, &live, &[], &[hidden.clone()], &HashMap::new(), &HashMap::new(), |_| None);
+        let parent_x = |c: usize| list[list[c].spawn_rel as usize].pos[0];
+        assert_eq!(parent_x(2), 5.0, "child of slot 5 attached to the wrong object");
+        assert_eq!(parent_x(3), 9.0, "child of an undisplayable object lost its parent");
+        assert_eq!(parent_x(5), 5.0, "the undisplayable object's own link was not remapped");
+        assert_eq!(list[4].spawn_rel, 754, "an out-of-range parent must be left as found");
+        // Deleting the parent orphans its children.
+        let (list, _) = build_save_list(&src, &[live[0].clone(), live[2].clone()], &[], &[], &HashMap::new(), &HashMap::new(), |_| None);
+        assert_eq!(list[1].spawn_rel, -1);
     }
 
     /// An angle typed into the properties panel must survive the save + reload and read
@@ -24086,7 +23707,18 @@ mod save_stress {
             let after = mvar::parse_variant(&work).unwrap().objects;
             assert_eq!(after.len(), v.objects.len(), "{}: object count changed", src.display());
             for (i, (a, b)) in after.iter().zip(v.objects.iter()).enumerate() {
-                assert_same(a, b, &format!("{} object {i}", src.file_name().unwrap().to_string_lossy()));
+                let what = format!("{} object {i}", src.file_name().unwrap().to_string_lossy());
+                // The save packs the slots, so a link is the same when it names the same OBJECT. A link
+                // to a slot that was empty may be kept or cleared, but must never gain a parent.
+                let mut want = b.clone();
+                if b.spawn_rel >= 0 {
+                    want.spawn_rel = match v.objects.iter().position(|p| p.slot as i32 == b.spawn_rel) {
+                        Some(n) => n as i32,
+                        None if (b.spawn_rel as usize) < after.len() => -1,
+                        None => b.spawn_rel,
+                    };
+                }
+                assert_same(a, &want, &what);
             }
             let first = std::fs::read(&work).unwrap();
             if first != before {

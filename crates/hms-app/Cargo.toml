@@ -8,25 +8,15 @@ license.workspace = true
 name = "hms-app"
 path = "src/main.rs"
 
-# `injection` compiles in the in-process DLL-injection features (inject the payload into MCC +
-# read its live MMFs). It is OFF BY DEFAULT so a plain `cargo build`/release is the fully-offline
-# .mvar/map viewer + editor — it never injects `HaloMapStudioDLL.dll` into MCC and so never locks
-# that DLL/exe for iteration (the payload DLL and the offline map-parser DLL are the SAME file, so
-# an injecting build holds a lock on it while MCC runs). For live-dev with the injected features,
-# build with `--features injection`.
-[features]
-default = []
-injection = ["dep:hms-inject"]
-
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
 glam.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
-hms-inject = { path = "../hms-inject", optional = true }
-hms-ipc = { path = "../hms-ipc" }
 hms-native = { path = "../hms-native" }
+# #coll  collision BSP builder + MOPP encoder/VM (std only)
+hms-collision = { path = "../hms-collision" }
 # #reach-sound  FMOD bank reader, Vorbis decoder and the lazily-opened output device.
 hms-sound = { path = "../hms-sound" }
 hms-render = { path = "../hms-render" }
@@ -50,6 +40,9 @@ miniz_oxide = "0.8"
 memmap2.workspace = true
 # Auto-update: SHA-256 of a downloaded release archive (updater.rs).
 sha2 = "0.10"
+# #cache-writer: the three engine SHA-1 content hashes + per-page CRC-32 of a Reach cache .map.
+sha1 = "0.10"
+crc32fast = "1"
 
 # Auto-update HTTP client. Linux: rustls (pure Rust, bundled webpki roots). Windows: the
 # platform TLS (schannel via native-tls) — rustls' `ring` needs nasm for the msvc cross build,
@@ -59,7 +52,7 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Win32 bits (working-set trimming / memory stats) are Windows-only.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows = { workspace = true, features = ["Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Security", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 

@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use eframe::wgpu;
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_render::engine_gi::*;
 use hms_render::rtgi::{RtGi, RtGiScene, REGION_PASSES};
 

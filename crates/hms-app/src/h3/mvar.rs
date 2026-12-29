@@ -449,7 +449,7 @@ pub fn account_for_save(out: &mut H3Variant, before: &[H3VariantObject], after: 
     let price_of = |q: &[H3Quota], o: &H3VariantObject| -> f32 {
         // the base map's own objects are free, moved or not
         if !o.placed || o.flags & super::scenario::SLOT_SCENARIO != 0 { return 0.0; }
-        usize::try_from(o.quota).ok().and_then(|i| q.get(i)).map_or(0.0, |q| q.price)
+        usize::try_from(o.quota).ok().and_then(|i| q.get(i)).map_or(0.0, |q| q.price.max(0.0)) // -1 = unpriced; the game sums prices above 0 only
     };
     let (b, a) = (count(before), count(after));
     for (i, q) in out.quotas.iter_mut().enumerate() {
@@ -904,13 +904,32 @@ pub fn quota_entry(c: &H3Cache, q: &H3Quota) -> Option<(usize, Option<(i32, f32)
             Some((t, Some((d.i32_at(e + SANDBOX_OFF_MAX), d.f32_at(e + SANDBOX_OFF_PRICE)))))
         }
         QuotaSource::Scenario(class) => {
-            let t = super::objects::PLACEMENT_TABLES.iter().find(|t| t.class == class)?;
-            let (n, o) = c.block(sm + t.palette)?;
-            if q.index() >= n { return None; }
-            let (_, tag) = c.tag_ref(o + q.index() * super::objects::PALETTE_ELEM)?;
-            Some((tag, None))
+            let _ = class;
+            let (_, base) = scenario_palette(c, sm, q.kind())?;
+            Some((scenario_palette_ref(c, base, q.index() as u16 as i16)?, None))
         }
     }
+}
+
+/// The scenario's own object palette a quota kind (8..=12) indexes: (count, offset of entry 0).
+pub fn scenario_palette(c: &H3Cache, scnr: usize, kind: u32) -> Option<(usize, usize)> {
+    let class = match (H3Quota { definition: kind << 16, minimum: 0, maximum: 0, placed_on_map: 0, maximum_allowed: 0, price: 0.0 }).source()? {
+        QuotaSource::Scenario(k) => k,
+        QuotaSource::Sandbox(_) => return None,
+    };
+    let t = super::objects::PLACEMENT_TABLES.iter().find(|t| t.class == class)?;
+    c.block(scnr + t.palette)
+}
+
+/// The object tag at `index` from a scenario palette's base, as the game reads it: a SIGNED index
+/// with no comparison against the palette's count (halo3.dll sub_1800B7598). Outside the palette
+/// only a genuine object reference counts: its stored class must be the class of the tag it names.
+pub fn scenario_palette_ref(c: &H3Cache, base: usize, index: i16) -> Option<usize> {
+    if index == -1 { return None; }
+    let off = base.checked_add_signed(index as isize * super::objects::PALETTE_ELEM as isize)?;
+    if off + super::objects::PALETTE_ELEM > c.data().len() { return None; }
+    let (class, tag) = c.tag_ref(off)?;
+    (c.tag_class(tag) == Some(class) && OBJECT_CLASSES.iter().any(|k| **k == class)).then_some(tag)
 }
 
 /// The object definition tag of a quota in the base map, when it resolves.

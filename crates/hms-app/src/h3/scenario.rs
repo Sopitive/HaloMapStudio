@@ -268,7 +268,7 @@ mod tests {
     use super::super::edit::{build_h3_save_list, counts_toward_quota, forge_cost, forge_slots_used, placement_refusal, variant_to_editor, H3LiveMeta, H3_MARKER_TAG};
     use super::super::mvar::{parse_h3_variant, read_h3_map_id, shipped_variants, H3_SLOTS};
     use super::super::palette::{palette, H3PaletteItem};
-    use hms_ipc::ObjectInfo;
+    use crate::objinfo::ObjectInfo;
     use std::collections::{BTreeMap, HashMap};
 
     /// Every installed Halo 3 map that has shipped variants: (map stem, cache, palette, variants).

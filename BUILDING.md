@@ -2,7 +2,7 @@
 
 Halo Map Studio (HMS) is a Rust application (`hms-app`) plus a small C++ map-parser library
 (`HaloMapStudioDLL.dll` on Windows, `libhalomapstudio.so` on Linux). The two files must sit
-next to each other. Everything the build needs is in this repository: libdeflate, MinHook
+next to each other. Everything the build needs is in this repository: libdeflate
 and miniz are vendored under `native\`, there are no git submodules, and the only network use
 is cargo downloading crates from crates.io.
 
@@ -85,8 +85,7 @@ dist\windows-x64\
   README.md  LICENSE.md  COMMERCIAL-LICENSE.md  THIRD-PARTY-NOTICES.md
 ```
 
-This is the same file set as the release archive. The default build is the offline viewer and
-editor; the optional `injection` cargo feature (attaching to a running game) is not enabled.
+This is the same file set as the release archive. Halo Map Studio works on files only; it never attaches to or hooks a running game.
 
 ### Run it and point it at your game
 
@@ -132,7 +131,7 @@ A GPU with DirectX 12 or Vulkan support is required (wgpu picks one automaticall
   `target\` and `dist\`) from real-time scanning while building, and restore the file if it was
   quarantined. The binaries are unsigned.
 * **`LNK1104: cannot open file ... HaloMapStudioDLL.dll` / copy fails.** A running `hms-app.exe`
-  (or MCC, if the DLL was ever injected) holds the file. Close it and rebuild.
+  holds the file. Close it and rebuild.
 * **The app starts but says the native library is unavailable.** `HaloMapStudioDLL.dll` is not
   in the same folder as `hms-app.exe`, or Windows blocks it: right-click, Properties, Unblock,
   if you copied it from a downloaded archive. The dll uses the Visual C++ runtime that the Build

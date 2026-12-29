@@ -14,7 +14,7 @@
 #![cfg(test)]
 
 use glam::{Quat, Vec3};
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 
 use crate::objscene::ObjectScene;
 use crate::play_ctl::MoveInput;

@@ -49,7 +49,7 @@
 //! cone for it would make the mode refuse pickups for a reason nothing authored.
 
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_native::{CacheHandle, NativeDll};
 
 use crate::reach_strings::{self, ReachStrings};

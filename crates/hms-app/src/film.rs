@@ -1504,10 +1504,11 @@ pub fn find_films() -> Vec<std::path::PathBuf> {
 pub fn open(path: &Path) -> Result<Film, FilmError> {
     // #film-reader  Read-only, share READ|WRITE|DELETE, size from the HANDLE, positional reads:
     // safe on a `.temp` MCC is still writing (and on Windows, where it is not otherwise).
-    let f = crate::film_reader::open_with_retry(path, &crate::film_reader::Retry::PATIENT).map_err(|e| {
+    // #film-vss  A `.temp` MCC locks against readers is read from a shadow copy when elevated.
+    let f = crate::film_reader::open_or_snapshot(path, &crate::film_reader::Retry::PATIENT).map_err(|e| {
         e.log(path);
         FilmError::Io(e.to_string())
-    })?;
+    })?.file;
     let bytes = crate::film_reader::read_to_end(&f).map_err(|e| FilmError::Io(format!("{}: {e}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())))?;
     parse(&bytes)
 }
@@ -1533,10 +1534,11 @@ pub const HEADER_PREFIX_LEN: usize = 0x1F8A8;
 /// complete (the `flmh` chunk ends well inside the prefix); `data` comes back empty, so
 /// `FilmData::records` is NOT available from this path — use `open` for that.
 pub fn open_header(path: &Path) -> Result<Film, FilmError> {
-    let f = crate::film_reader::open_with_retry(path, &crate::film_reader::Retry::PATIENT).map_err(|e| {
+    // #film-vss  A `.temp` MCC locks against readers is read from a shadow copy when elevated.
+    let f = crate::film_reader::open_or_snapshot(path, &crate::film_reader::Retry::PATIENT).map_err(|e| {
         e.log(path);
         FilmError::Io(e.to_string())
-    })?;
+    })?.file;
     let buf = crate::film_reader::read_range(&f, 0, HEADER_PREFIX_LEN as u64)
         .map_err(|e| FilmError::Io(format!("{}: {e}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())))?;
     parse(&buf)
@@ -2077,6 +2079,27 @@ mod tests {
         let name_at = 12 + 0x02;
         bytes[name_at..name_at + 16].copy_from_slice(b"halo4 saved film");
         assert!(matches!(parse(&bytes), Err(FilmError::WrongGame(_))));
+    }
+
+    /// #film-vss  A snapshot (like a live `.temp`) ends wherever MCC had flushed to, often inside
+    /// a record: every whole record before the cut must still decode and none after it appear.
+    #[test]
+    fn a_film_cut_mid_record_keeps_every_whole_record_before_the_cut() {
+        let full = synth_film(4, &lens(40));
+        let whole = parse(&full).unwrap().data.records.len();
+        assert!(whole >= 20, "need a stream to cut");
+        let mut last = 0usize;
+        // the stream ends where the `_eof` chunk starts; cut inside its last record
+        let end = full.windows(4).rposition(|w| w == b"_eof").unwrap();
+        for cut in (end - 400..end).step_by(7).chain([end - 1]) {
+            let f = parse(&full[..cut]).expect("a cut film still parses");
+            let n = f.data.records.len();
+            assert!(n >= last && n <= whole, "records never go backwards or past the whole film");
+            last = n;
+        }
+        let f = parse(&full[..end - 1]).unwrap();
+        assert_eq!(f.data.records.len(), whole - 1, "losing one byte loses only the record it was in");
+        assert!(!f.data.framing_exact);
     }
 
     #[test]

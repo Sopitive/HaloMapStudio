@@ -18,7 +18,7 @@
 use crate::play_world::{PropWorld, StepStats};
 use crate::physics_settle::StaticWorld;
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_native::{CacheHandle, NativeDll};
 use std::collections::HashMap;
 use std::io::Write;

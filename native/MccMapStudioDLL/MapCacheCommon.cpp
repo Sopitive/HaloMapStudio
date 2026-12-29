@@ -872,7 +872,9 @@ const char* ResolveStringId(CacheHandle* cache, int32_t stringId) {
 // -----------------------------------------------------------------------------
 
 bool ParseGestalt(CacheHandle* cache) {
-    if (cache->gestaltParsed) return true;
+    if (cache->gestaltParsed.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> gestaltLock(cache->gestaltMutex);
+    if (cache->gestaltParsed.load(std::memory_order_relaxed)) return true;
     int zoneIdx = FindGlobalTag(cache, "zone");
     if (zoneIdx < 0) { NativeDiag("Gestalt: no zone tag"); return false; }
     int64_t metaOff = TagMetaFileOff(cache, cache->tags[zoneIdx].metaPointerRaw);
@@ -919,7 +921,7 @@ bool ParseGestalt(CacheHandle* cache) {
         e.fixupsBlockCount   = fb.count;
         e.fixupsBlockPointer = fb.pointer;
     }
-    cache->gestaltParsed = true;
+    cache->gestaltParsed.store(true, std::memory_order_release);
     return true;
 }
 

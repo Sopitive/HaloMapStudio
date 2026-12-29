@@ -48,7 +48,6 @@
       <ControlFlowGuard>Guard</ControlFlowGuard>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>$(SolutionDir)packages\minhook.1.3.3\lib\native\include;$(SolutionDir)packages\minhook.1.3.3\lib\native\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -73,7 +72,6 @@
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <ControlFlowGuard>Guard</ControlFlowGuard>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>$(SolutionDir)packages\minhook.1.3.3\lib\native\include;$(SolutionDir)packages\minhook.1.3.3\lib\native\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -90,14 +88,11 @@
   <ItemGroup>
     <ClInclude Include="framework.h" />
     <ClInclude Include="pch.h" />
-    <ClInclude Include="EngineThreadResolver.h" />
-    <ClInclude Include="HaloReachTagHelpers.h" />
     <ClInclude Include="MapBitmapParser.h" />
     <ClInclude Include="MapBspParser.h" />
     <ClInclude Include="MapCacheCommon.h" />
     <ClInclude Include="MapModelParser.h" />
     <ClInclude Include="miniz.h" />
-    <ClInclude Include="$(SolutionDir)packages\minhook.1.3.3\lib\native\include\MinHook.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp">
@@ -106,8 +101,6 @@
     </ClCompile>
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="Logging.cpp" />
-    <ClCompile Include="HostByteHelper.cpp" />
-    <ClCompile Include="FramePumpHook.cpp" />
     <ClCompile Include="MapCacheCommon.cpp" />
     <ClCompile Include="MapCacheUnload.cpp" />
     <ClCompile Include="MapBitmapParser.cpp" />
@@ -125,44 +118,11 @@
     <ClCompile Include="OverlayWalker.cpp" />
     <ClCompile Include="ScenarioExposureWalker.cpp" />
     <ClCompile Include="LightmapParser.cpp" />
-    <ClCompile Include="MapInfoSnapshot.cpp" />
-    <ClCompile Include="ForgePaletteSnapshot.cpp" />
-    <ClCompile Include="ObjectTableSnapshot.cpp" />
-    <ClCompile Include="PlayerModeSnapshot.cpp" />
-    <ClCompile Include="PoseSnapshot.cpp" />
-    <ClCompile Include="TransformQueueSnapshot.cpp" />
-    <ClCompile Include="WorldSpawnSnapshot.cpp" />
-    <ClCompile Include="ForgeSpawnAndPose.cpp" />
-    <ClCompile Include="SpawnDefinitionLive.cpp" />
-    <ClCompile Include="ForgeObjectTableSnapshot.cpp" />
-    <ClCompile Include="MegaloObjectSnapshot.cpp" />
-    <ClCompile Include="ForgeGtLabelsMmf.cpp" />
-    <ClCompile Include="ForgeObjectEdit.cpp" />
-    <ClCompile Include="ForgeBudgetBypass.cpp" />
-    <ClCompile Include="ForgeBarrierBypass.cpp" />
-    <ClCompile Include="ForgePhysics.cpp" />
     <ClCompile Include="ScenarioForgePaletteWalker.cpp" />
     <ClCompile Include="ScenarioObjectWalker.cpp" />
     <ClCompile Include="ScenarioTriggerVolumeWalker.cpp" />
     <ClCompile Include="SoftCeilingWalker.cpp" />
     <ClCompile Include="ChangeColorWalker.cpp" />
-    <!-- MinHook source files (precompiled header excluded — they're C). -->
-    <ClCompile Include="$(SolutionDir)packages\minhook.1.3.3\lib\native\src\buffer.c">
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="$(SolutionDir)packages\minhook.1.3.3\lib\native\src\hook.c">
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="$(SolutionDir)packages\minhook.1.3.3\lib\native\src\trampoline.c">
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="$(SolutionDir)packages\minhook.1.3.3\lib\native\src\HDE\hde64.c">
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>
-      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">NotUsing</PrecompiledHeader>
-    </ClCompile>
     <!-- miniz: vendored single-header (richgel999/miniz 3.1.x, public domain).
          miniz.c is the ONE TU that defines MINIZ_IMPLEMENTATION. Compiled as C
          (no PCH, no SDLCheck — miniz uses some patterns SDL's stricter checks

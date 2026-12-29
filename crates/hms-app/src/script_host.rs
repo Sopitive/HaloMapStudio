@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use eframe::wgpu;
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_native::NativeDll;
 use hms_render::{Camera, SceneRenderer};
 
@@ -29,6 +29,14 @@ use crate::script;
 /// Per-object editable data the host needs for `set`/`get`/filtering (subset of the App's ObjMeta).
 #[derive(Clone, Default)]
 struct HMeta {
+    placement: u8,
+    weapon_clips: u8,
+    tele_channel: u8,
+    tele_passability: u8,
+    location_name: u16,
+    spawn_rel: i32,
+    slot: u16,
+
     name: String,
     team: u8,
     color: i32,
@@ -1047,6 +1055,13 @@ impl ScriptHost {
             self.colors.insert(datum, (o.team, cu));
             let label = variant.labels.get(o.label_idx as usize).cloned().unwrap_or_default();
             self.meta.insert(datum, HMeta {
+                placement: o.placement,
+                weapon_clips: o.weapon_clips,
+                tele_channel: o.tele_channel,
+                tele_passability: o.tele_passability,
+                location_name: o.location_name,
+                spawn_rel: o.spawn_rel,
+                slot: o.slot,
                 name: name.clone(),
                 team: o.team,
                 color: o.color,
@@ -2894,16 +2909,13 @@ impl ScriptHost {
                 let f = filter.unwrap_or_default().to_lowercase();
                 let mut s = String::new();
                 let mut n = 0;
-                for (i, (_, _, name, _)) in self.place_palette.iter().enumerate() {
+                for (i, (mode, _, name, _)) in self.place_palette.iter().enumerate() {
                     if !f.is_empty() && !name.to_lowercase().contains(&f) {
                         continue;
                     }
-                    s.push_str(&format!("  #{i}  {name}\n"));
+                    let size = self.scene.as_ref().map(|sc| sc.palette_size(*mode)).unwrap_or_default();
+                    s.push_str(&format!("  #{i}  {name}  {size}\n"));
                     n += 1;
-                    if n >= 400 {
-                        s.push_str("  … (truncated)\n");
-                        break;
-                    }
                 }
                 Ok(format!("{n} palette objects:\n{s}"))
             }
@@ -2990,7 +3002,7 @@ impl ScriptHost {
                     self.colors.insert(datum, (rec.team as u8, rec.color.unwrap_or(0xFF)));
                     self.h4_records.insert(datum, rec);
                 } else {
-                    self.meta.insert(datum, HMeta { name: name.clone(), team: mvar::TEAM_NEUTRAL, color: -1, ..Default::default() });
+                    self.meta.insert(datum, HMeta { placement: mvar::PLACEMENT_DEFAULT_SPAWNABLE, spawn_rel: -1, slot: u16::MAX, location_name: u16::MAX, name: name.clone(), team: mvar::TEAM_NEUTRAL, color: -1, ..Default::default() });
                 }
                 self.objects.push(ObjectInfo {
                     datum, type_sig: 0, sig0: 0, sig1: 0,
@@ -3134,13 +3146,20 @@ impl ScriptHost {
                     }
                     "radius" | "width" => m.boundary[0] = crate::wu_to_bval(value.parse().map_err(|_| "need a number")?),
                     "length" => m.boundary[1] = crate::wu_to_bval(value.parse().map_err(|_| "need a number")?),
-                    "top" => m.boundary[2] = crate::wu_to_bval(value.parse().map_err(|_| "need a number")?),
-                    "bottom" => m.boundary[3] = crate::wu_to_bval(value.parse().map_err(|_| "need a number")?),
+                    "top" | "bottom" => {
+                        let slot = crate::reach_properties::height_slot(m.boundary_shape, field == "bottom");
+                        m.boundary[slot] = crate::wu_to_bval(value.parse().map_err(|_| "need a number")?);
+                    }
                     "b0" => m.boundary[0] = value.parse().map_err(|_| "b0 must be 0..2047")?,
                     "b1" => m.boundary[1] = value.parse().map_err(|_| "b1 must be 0..2047")?,
                     "b2" => m.boundary[2] = value.parse().map_err(|_| "b2 must be 0..2047")?,
                     "b3" => m.boundary[3] = value.parse().map_err(|_| "b3 must be 0..2047")?,
-                    other => return Err(format!("unknown field '{other}'")),
+                    other => crate::reach_properties::Properties {
+                        placement: &mut m.placement, clips: &mut m.weapon_clips,
+                        channel: &mut m.tele_channel, passability: &mut m.tele_passability,
+                        location: &mut m.location_name, parent: &mut m.spawn_rel,
+                        cached_type: m.cached_type, slot: m.slot,
+                    }.set(other, &value)?,
                 }
                 let cu = if m.color < 0 { 0xFFu8 } else { m.color as u8 };
                 let team = m.team;
@@ -3503,6 +3522,11 @@ impl ScriptHost {
                 m.name, if m.team == 0xFF { -1 } else { m.team as i32 }, crate::forge_team_name(if m.team == 0xFF { -1 } else { m.team as i32 }), // 8 = neutral, -1 = none
                 m.color, m.cached_type, m.spawn_seq, m.respawn, m.label, m.boundary_shape, m.scale()
             ));
+            if m.h4_scale.is_none() {
+                s.push_str(&format!("  placement={} [{}] slot={} parent={} clips={} channel={} passability={} location_name={} boundary={:?}\n",
+                    m.placement, crate::placement_summary(m.placement), m.slot, m.spawn_rel, m.weapon_clips,
+                    m.tele_channel, m.tele_passability, m.location_name, m.boundary));
+            }
             s.push_str(&format!("  {}\n", m.flags_line(datum, &self.globals)));
             // #damage the DAMAGE display state + the states this object's model (and its
             // attachments) actually author — what the object panel's DAMAGE dropdown offers.
@@ -3544,6 +3568,7 @@ fn h4_hmeta(rec: &H4PlacedObject, name: &str, labels: &[String]) -> HMeta {
         boundary: rec.shape_values,
         flags: Default::default(),
         h4_scale: Some(rec.scale()),
+        ..Default::default()
     }
 }
 
@@ -4224,12 +4249,6 @@ fn hide_console() {}
 // `--exec` / `--script` with no window - which is how a prefab placement gets a screenshot and a
 // regression test without a human.
 //
-// WHAT THE HOST CANNOT SEE: the host keeps a thin per-object record for Reach (`HMeta`: team,
-// colour, respawn, spawn sequence, label, boundary, the pseudo-flags) because it cannot save a
-// Reach variant at all - the placement flags, the teleporter channel and the spare-clip count
-// only exist on the interactive app's full `ObjMeta`. So a Reach `prefab save` here says what it
-// could not capture instead of pretending. Halo 4 / H2A keep the FULL `.mvar` record
-// (`h4_records`), so a Halo 4 capture here is complete.
 impl crate::prefab::PrefabScene for ScriptHost {
     fn pf_target(&self) -> Option<(mapcat::Game, String)> {
         if self.map_path.is_empty() {
@@ -4368,15 +4387,15 @@ impl crate::prefab::PrefabScene for ScriptHost {
             spawn_time: m.respawn,
             spawn_sequence: m.spawn_seq,
             user_data: rec.map(|r| r.user_data as i32).unwrap_or(0),
-            placement: rec.map(|r| (r.placement & 0xFF) as u8).unwrap_or(mvar::PLACEMENT_DEFAULT_SPAWNABLE),
+            placement: rec.map(|r| (r.placement & 0xFF) as u8).unwrap_or(m.placement),
             engine_flags: 0,
             placement_hi: rec.map(|r| (r.placement >> 8) as u8).unwrap_or(0),
             shape: m.boundary_shape,
             shape_wu,
             labels,
-            tele_channel: 0,
-            tele_passability: 0,
-            weapon_clips: 0,
+            tele_channel: m.tele_channel,
+            tele_passability: m.tele_passability,
+            weapon_clips: m.weapon_clips,
             object_type: m.cached_type,
             scale_q: rec.map(|r| r.scale_q).filter(|q| *q != crate::h4::mvar::SCALE_Q_DEFAULT),
             locked: rec.map(|r| r.locked).unwrap_or(false),
@@ -4402,7 +4421,10 @@ impl crate::prefab::PrefabScene for ScriptHost {
             (false, _, Some(t)) => (t.0, t.1, t.2.clone(), t.3, None),
             _ => return Err(format!("palette row {pal} is out of range")),
         };
-        let mut hm = HMeta { name: name.clone(), team: team_u8, color: o.color.map(|c| c as i32).unwrap_or(-1),
+        let mut hm = HMeta {
+            placement: o.placement, weapon_clips: o.weapon_clips, tele_channel: o.tele_channel,
+            tele_passability: o.tele_passability, location_name: u16::MAX, spawn_rel: -1, slot: u16::MAX,
+            name: name.clone(), team: team_u8, color: o.color.map(|c| c as i32).unwrap_or(-1),
             cached_type: o.object_type, spawn_seq: o.spawn_sequence, respawn: o.spawn_time,
             label: o.labels.first().cloned().unwrap_or_default(), boundary_shape: o.shape, boundary: [0; 4],
             flags: forge_scale::ObjFlags { scaled: o.scaled, shadow: o.shadow, damage: o.damage }, h4_scale: None };
@@ -4508,16 +4530,7 @@ impl ScriptHost {
 
     /// #prefab The `prefab …` verb in the headless host.
     fn prefab_command(&mut self, args: &str) -> Result<String, String> {
-        let saving = args.trim_start().to_ascii_lowercase().starts_with("save");
-        let reach = self.h4_scene.is_none() && self.scene.is_some();
-        let out = crate::prefab::command(self, args)?;
-        if saving && reach {
-            return Ok(format!(
-                "{out}\n  ! captured headlessly: the placement flags, teleporter channel and spare-clip count are not tracked \
-                 outside the interactive app, so they were left at their defaults. Save the prefab from the app for the full record."
-            ));
-        }
-        Ok(out)
+        crate::prefab::command(self, args)
     }
 }
 

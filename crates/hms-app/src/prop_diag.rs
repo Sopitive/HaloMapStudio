@@ -8,7 +8,7 @@
 use crate::play_world::PropSession;
 use crate::scene::SceneController;
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 
 /// The report. `fixed` places every Forge structural piece (`levels\forge\ff_*`) as Fixed physics,
 /// otherwise Normal; loose objects are always Normal.

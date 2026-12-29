@@ -243,6 +243,85 @@ impl CollisionBsp {
         Some((b, used))
     }
 
+    /// #coll-gate  Point classification by the engine's tree: `Some(true)` = solid (a `NONE`
+    /// child), `Some(false)` = empty (a leaf), `None` = the point falls in a kd super-node cell
+    /// the engine treats as "empty/never tested" (meaning UNRESOLVED), or the tree is broken.
+    pub fn point_class(&self, p: Vec3) -> Option<bool> {
+        let mut c: u32;
+        if self.supers.is_empty() {
+            c = 0;
+        } else {
+            let (mut si, mut slot) = (0usize, 0usize);
+            loop {
+                let sn = self.supers.get(si)?;
+                while slot < 15 {
+                    let axis = ((sn[31] >> (2 * slot)) & 3) as usize;
+                    if axis > 2 {
+                        return None;
+                    }
+                    slot = if p[axis] - f32::from_bits(sn[slot]) >= 0.0 { 2 * slot + 2 } else { 2 * slot + 1 };
+                }
+                let ch = sn[15 + (slot - 15)];
+                if ch == 0 || ch & 0x8000_0000 != 0 {
+                    return None;
+                }
+                if ch & 0xC000_0000 == 0x4000_0000 {
+                    c = ch & 0xBFFF_FFFF;
+                    break;
+                }
+                si = ch as usize;
+                slot = 0;
+            }
+        }
+        for _ in 0..4096 {
+            if c == 0xFFFF_FFFF {
+                return Some(true);
+            }
+            if c & 0x8000_0000 != 0 {
+                return Some(false);
+            }
+            let &[pl, bk, fr] = self.nodes.get(c as usize)?;
+            let pn = self.planes.get((pl & 0x7FFF_FFFF) as usize)?;
+            c = if pn[0] * p.x + pn[1] * p.y + pn[2] * p.z - pn[3] >= 0.0 { fr } else { bk };
+        }
+        None
+    }
+
+    /// #coll-gate  which surfaces any leaf reference can reach (direct, or through a bsp2d subtree).
+    pub fn referenced_surfaces(&self) -> Vec<bool> {
+        let mut seen = vec![false; self.surf.len()];
+        let mut stack: Vec<i64> = Vec::new();
+        for &(_, _, root) in &self.refs {
+            stack.push(if self.large { root as i32 as i64 } else { (root as u16 as i16) as i64 });
+        }
+        let mut visited = std::collections::HashSet::new();
+        while let Some(c) = stack.pop() {
+            if c == -1 {
+                continue;
+            }
+            if c < 0 {
+                let mask = if self.large { 0x7FFF_FFFFi64 } else { 0x7FFFi64 };
+                if let Some(s) = seen.get_mut((c & mask) as usize) {
+                    *s = true;
+                }
+                continue;
+            }
+            if !visited.insert(c) {
+                continue;
+            }
+            if let Some(&(_, _, _, l, r)) = self.b2.get(c as usize) {
+                stack.push(l as i64);
+                stack.push(r as i64);
+            }
+        }
+        seen
+    }
+
+    /// #coll-gate  the plane table (probe access).
+    pub fn planes_for_probe(&self) -> &[[f32; 4]] {
+        &self.planes
+    }
+
     pub fn surface_count(&self) -> usize {
         self.surf.len()
     }
@@ -296,14 +375,20 @@ impl CollisionBsp {
     /// First hit of the segment `p0 -> p1`: `(t in [0,1], surface)`. Invalid surfaces are not
     /// special-cased (the engine's flag filtering is per caller).
     pub fn ray(&self, p0: Vec3, p1: Vec3) -> Option<(f32, usize)> {
+        self.ray_counted(p0, p1).0
+    }
+
+    /// #coll-gate  [`ray`](Self::ray) plus the number of tree nodes (bsp3d + kd super) visited:
+    /// the query-cost measure the collision encoder is compared with.
+    pub fn ray_counted(&self, p0: Vec3, p1: Vec3) -> (Option<(f32, usize)>, usize) {
         let d = p1 - p0;
-        let mut st = RayState { best: (2.0, usize::MAX), stack: Vec::new() };
+        let mut st = RayState { best: (2.0, usize::MAX), stack: Vec::new(), visits: 0 };
         if !self.supers.is_empty() {
             self.walk_super(0, 0, 0.0, 1.0, p0, d, &mut st);
         } else if !self.nodes.is_empty() {
             self.walk_node(0, 0.0, 1.0, p0, d, &mut st);
         }
-        (st.best.1 != usize::MAX).then_some((st.best.0, st.best.1))
+        ((st.best.1 != usize::MAX).then_some((st.best.0, st.best.1)), st.visits)
     }
 
     fn bsp2d_lookup(&self, root: u32, a: f32, b: f32) -> Option<usize> {
@@ -381,6 +466,7 @@ impl CollisionBsp {
             return;
         }
         let Some(&[pl, bk, fr]) = self.nodes.get(c as usize) else { return };
+        st.visits += 1;
         let pidx = pl & 0x7FFF_FFFF;
         let Some(pn) = self.planes.get(pidx as usize) else { return };
         let n3 = Vec3::new(pn[0], pn[1], pn[2]);
@@ -410,6 +496,7 @@ impl CollisionBsp {
 
     fn walk_super(&self, si: usize, slot: usize, a: f32, bt: f32, p0: Vec3, d: Vec3, st: &mut RayState) {
         let Some(sn) = self.supers.get(si) else { return };
+        st.visits += 1;
         if slot >= 15 {
             let c = sn[15 + (slot - 15)];
             if c == 0 || c & 0x8000_0000 != 0 {
@@ -454,6 +541,7 @@ impl CollisionBsp {
 struct RayState {
     best: (f32, usize),
     stack: Vec<Option<(u32, bool)>>,
+    visits: usize,
 }
 
 /// Size of one `instanced geometries definitions` element in the resource.

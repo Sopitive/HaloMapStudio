@@ -1603,12 +1603,12 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "crc32fast",
  "eframe",
  "env_logger",
  "glam",
  "half",
- "hms-inject",
- "hms-ipc",
+ "hms-collision",
  "hms-native",
  "hms-render",
  "hms-sound",
@@ -1622,6 +1622,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "ureq",
  "windows 0.58.0",
@@ -1629,23 +1630,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "hms-inject"
+name = "hms-collision"
 version = "1.8.0"
-dependencies = [
- "anyhow",
- "log",
- "windows 0.58.0",
-]
-
-[[package]]
-name = "hms-ipc"
-version = "1.8.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "log",
- "windows 0.58.0",
-]
 
 [[package]]
 name = "hms-mcp"

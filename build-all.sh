@@ -12,8 +12,7 @@
 #                               <version> = [workspace.package].version in Cargo.toml; the archive
 #                               holds one top-level folder of the same name. See RELEASING.md.
 #
-# Windows output is genuine MSVC ABI (via cargo-xwin). Release builds are the
-# offline editor: the optional `injection` cargo feature is NOT enabled here.
+# Windows output is genuine MSVC ABI (via cargo-xwin).
 set -euo pipefail
 cd "$(dirname "$0")"
 PROFILE=release; PROFILE_FLAG=--release

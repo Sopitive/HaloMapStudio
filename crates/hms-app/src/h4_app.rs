@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 
 use crate::h4::edit::{
     build_h4_save_list_core, h4_tag, palette_items, palette_object_type, shape_wu_to_raw, variant_to_editor, H4GateInputs, H4ObjMeta,

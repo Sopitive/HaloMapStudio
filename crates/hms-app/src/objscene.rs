@@ -1,7 +1,7 @@
 //! `ObjectScene`: the game-agnostic "object scene" surface the editor verbs talk to.
 //!
 //! Every editor verb (select / box-select / wireframe / gizmo / place / dup / delete / undo /
-//! magnet / settle / script `pick`) operates on `hms_ipc::ObjectInfo` + `ObjMeta` plus a
+//! magnet / settle / script `pick`) operates on `crate::objinfo::ObjectInfo` + `ObjMeta` plus a
 //! small set of scene queries. This trait is that set:
 //! `SceneController` (Reach) forwards to its own methods verbatim, and
 //! `h4::edit_scene::H4ObjectScene` implements the same surface over the pure-Rust Halo 4 reader,
@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use eframe::wgpu;
 use glam::{Mat4, Quat, Vec3};
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_render::{GpuMesh, MeshRenderer};
 
 /// The five dynamic renderer lanes a rebuild refreshes (`set_dynamic_*`): the Reach 5-tuple

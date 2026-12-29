@@ -1718,7 +1718,7 @@ impl StaticWorld for SceneLevel<'_> {
 /// Bodies and hulls straight from the object scene.
 pub struct SceneSource<'a> {
     pub scene: &'a dyn crate::objscene::ObjectScene,
-    pub objects: &'a [hms_ipc::ObjectInfo],
+    pub objects: &'a [crate::objinfo::ObjectInfo],
     /// The tags, for vehicles' physics blocks. `None` = no vehicle is simulated.
     pub tags: Option<(&'a hms_native::NativeDll, hms_native::CacheHandle)>,
 }
@@ -1819,7 +1819,7 @@ pub fn seed_role(native: &hms_native::NativeDll, cache: hms_native::CacheHandle,
 
 pub fn seed_world(
     scene: &dyn crate::objscene::ObjectScene,
-    objects: &[hms_ipc::ObjectInfo],
+    objects: &[crate::objinfo::ObjectInfo],
     modes: &HashMap<u32, u8>,
     native: &hms_native::NativeDll,
     cache: hms_native::CacheHandle,
@@ -1982,7 +1982,7 @@ impl PropSession {
         native: &hms_native::NativeDll,
         cache: hms_native::CacheHandle,
         scene: &dyn crate::objscene::ObjectScene,
-        objects: &[hms_ipc::ObjectInfo],
+        objects: &[crate::objinfo::ObjectInfo],
     ) -> HullStep {
         if self.disabled {
             return HullStep::default();
@@ -2019,7 +2019,7 @@ impl PropSession {
                 }
                 i += 1;
             }
-            let others: Vec<hms_ipc::ObjectInfo> = objects.iter().filter(|o| !mine.contains(&o.datum)).copied().collect();
+            let others: Vec<crate::objinfo::ObjectInfo> = objects.iter().filter(|o| !mine.contains(&o.datum)).copied().collect();
             self.driven_world.regather(here, scene, &others, native, cache);
         }
         let (mut pos, mut rot, mut vel, mut ang) = (ride.drive.pos, ride.drive.basis(), ride.drive.vel, ride.drive.ang_vel);
@@ -2084,7 +2084,7 @@ impl PropSession {
         native: &hms_native::NativeDll,
         cache: hms_native::CacheHandle,
         scene: &dyn crate::objscene::ObjectScene,
-        objects: &[hms_ipc::ObjectInfo],
+        objects: &[crate::objinfo::ObjectInfo],
         player: Option<PlayerPusher>,
         vehicles: &[VehiclePusher],
         actors: &mut crate::reach_actor::ActorScene,
@@ -2163,7 +2163,7 @@ impl PropSession {
         // the Forge colour, the damage state and the editor scale -- moved with the body
         let disp = world.displaced_scaled();
         let asleep: Vec<bool> = disp.iter().map(|(d, ..)| world.is_asleep(*d).unwrap_or(true)).collect();
-        let info_of: HashMap<u32, &hms_ipc::ObjectInfo> = objects.iter().map(|o| (o.datum, o)).collect();
+        let info_of: HashMap<u32, &crate::objinfo::ObjectInfo> = objects.iter().map(|o| (o.datum, o)).collect();
         let mut keep: Vec<u32> = Vec::with_capacity(disp.len());
         for ((datum, origin, rot, scale), asleep) in disp.iter().zip(asleep) {
             let Some(o) = info_of.get(datum) else { continue };
@@ -2224,7 +2224,7 @@ impl PropSession {
         native: &hms_native::NativeDll,
         cache: hms_native::CacheHandle,
         scene: &dyn crate::objscene::ObjectScene,
-        objects: &[hms_ipc::ObjectInfo],
+        objects: &[crate::objinfo::ObjectInfo],
     ) -> bool {
         let src = SceneSource { scene, objects, tags: Some((native, cache)) };
         self.world.as_mut().is_some_and(|w| w.wake(datum, &src))
@@ -2237,7 +2237,7 @@ impl PropSession {
         native: &hms_native::NativeDll,
         cache: hms_native::CacheHandle,
         scene: &dyn crate::objscene::ObjectScene,
-        objects: &[hms_ipc::ObjectInfo],
+        objects: &[crate::objinfo::ObjectInfo],
         launch: &mut crate::play_launch::Launchers,
     ) {
         if self.disabled || launch.is_empty() {
@@ -2287,7 +2287,7 @@ pub fn bare_riding(
     index: &mut crate::play_vehicle::VehicleIndex,
     native: &hms_native::NativeDll,
     cache: hms_native::CacheHandle,
-    o: &hms_ipc::ObjectInfo,
+    o: &crate::objinfo::ObjectInfo,
 ) -> Option<crate::play_vehicle::Riding> {
     use crate::play_vehicle::{Riding, RideAppearance, RidePhase};
     let entry = index.entry(native, cache, o.primary_tag)?;
@@ -2441,7 +2441,7 @@ mod gates {
         use crate::play_launch::{Launchers, ObjType};
         let Some((_g, native, cache)) = crate::reach_actor::tests::open_reach_for("forge_halo") else { return };
         let tag_of = |suffix: &str| native.tags_by_group(cache, "bloc").into_iter().find(|&t| native.tag_name(cache, t).is_some_and(|n| n.ends_with(suffix))).expect("the launcher tag");
-        let placed = |tag: u32| hms_ipc::ObjectInfo { datum: 0x7100, type_sig: 0, sig0: 0, sig1: 0, pos: [0.0, 0.0, 0.0], health: 1.0, shield: 1.0, mode_tag: 0, fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: tag, variant_name_sid: 0 };
+        let placed = |tag: u32| crate::objinfo::ObjectInfo { datum: 0x7100, type_sig: 0, sig0: 0, sig1: 0, pos: [0.0, 0.0, 0.0], health: 1.0, shield: 1.0, mode_tag: 0, fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: tag, variant_name_sid: 0 };
         let fly = |tag: u32, start: Vec3, ticks: usize| -> Vec<(Vec3, Vec3, bool)> {
             let mut launch = Launchers::default();
             launch.refresh(&native, cache, &[placed(tag)]);
@@ -2884,7 +2884,7 @@ mod gates {
         fn rebuild_pending(&self) -> bool { false }
         fn maybe_rebuild(
             &mut self,
-            _o: &[hms_ipc::ObjectInfo],
+            _o: &[crate::objinfo::ObjectInfo],
             _c: &HashMap<u32, (u8, u8)>,
             _m: &hms_render::MeshRenderer,
             _d: &eframe::wgpu::Device,
@@ -2907,17 +2907,17 @@ mod gates {
         fn raw_tag_class(&self, _t: u32) -> Option<String> { None }
         fn bsp_flags_report(&self) -> String { String::new() }
         fn blocker_overlay(&self) -> (&[([f32; 3], [f32; 4])], &[([f32; 3], [f32; 3], [f32; 3])]) { (&[], &[]) }
-        fn collision_world_edges(&self, _o: &hms_ipc::ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { Vec::new() }
-        fn physics_world_edges(&self, _o: &hms_ipc::ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { Vec::new() }
+        fn collision_world_edges(&self, _o: &crate::objinfo::ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { Vec::new() }
+        fn physics_world_edges(&self, _o: &crate::objinfo::ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { Vec::new() }
         fn spawn_camera_pose(&self) -> Option<(Vec3, f32, f32)> { None }
-        fn physics_body(&self, o: &hms_ipc::ObjectInfo) -> Option<PhysBody> { self.src.physics_body(o.datum) }
+        fn physics_body(&self, o: &crate::objinfo::ObjectInfo) -> Option<PhysBody> { self.src.physics_body(o.datum) }
         fn static_tris_in_aabb(&self, mn: Vec3, mx: Vec3, out: &mut Vec<[Vec3; 3]>) {
             floor().as_slice().gather(mn, mx, out);
         }
     }
 
-    fn obj(datum: u32, pos: Vec3, mode_tag: u32) -> hms_ipc::ObjectInfo {
-        hms_ipc::ObjectInfo {
+    fn obj(datum: u32, pos: Vec3, mode_tag: u32) -> crate::objinfo::ObjectInfo {
+        crate::objinfo::ObjectInfo {
             datum,
             type_sig: 0,
             sig0: 0,
@@ -3038,7 +3038,7 @@ mod gates {
         let mut sc = crate::scene::SceneController::new_shared(native.clone());
         sc.attach_cache(cache);
         let native = &*native;
-        let mut objects: Vec<hms_ipc::ObjectInfo> = Vec::new();
+        let mut objects: Vec<crate::objinfo::ObjectInfo> = Vec::new();
         for group in ["scen", "bloc", "weap", "eqip", "crea"] {
             for tag in native.tags_by_group(cache, group) {
                 let p = native.resolve_phmo(cache, tag);

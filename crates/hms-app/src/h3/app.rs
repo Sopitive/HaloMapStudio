@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use eframe::egui;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 
 use super::edit::{build_h3_save_list, H3EditorSet, H3SaveReport, h3_tag, variant_to_editor, H3LiveMeta, ScnEntry, StorageRole, H3_MARKER_TAG, MP_EDIT_MASK, MP_SYMMETRY_MASK, MP_NOT_AT_START, MP_UNIQUE, NEW_SLOT};
 use super::scenario::{is_scenario_datum, SLOT_SCENARIO};
@@ -179,7 +179,7 @@ impl App {
             cat.push(it.block as u32);
             catname.push(it.category.to_string());
         }
-        log::info!("h3 forge palette: {} rows over {} categories", items.len(), super::palette::CATEGORY_NAMES.len());
+        log::info!("h3 palette: {} rows, {} of them outside the Forge palette", items.len(), items.iter().filter(|it| it.block >= super::palette::CATEGORY_MAP_OBJECTS).count());
         self.static_palette = static_pal;
         self.static_palette_cat = cat;
         self.static_palette_catname = catname;

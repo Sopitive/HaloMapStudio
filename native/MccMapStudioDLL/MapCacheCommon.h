@@ -118,7 +118,12 @@ struct CacheHandle {
     std::vector<TagClass> classes;
     std::vector<TagEntry> tags;
 
-    bool                       gestaltParsed = false;
+    // Set (release) only after resourceEntries is complete; read (acquire) without the lock.
+    // Parallel model decode enters ParseGestalt from every worker at once. Unguarded, each of them
+    // resized and refilled resourceEntries under the others, and models read a half-built entry:
+    // they failed to open and were never drawn.
+    std::atomic<bool>          gestaltParsed{ false };
+    std::mutex                 gestaltMutex;
     std::vector<ResourceEntry> resourceEntries;
 
     bool                          layoutParsed = false;

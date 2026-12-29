@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_render::rtgi::{RtGiDynamic, DYN_NODE_CAP, DYN_TRI_CAP};
 
 use crate::lightbake::GpuBvh;

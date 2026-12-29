@@ -37,7 +37,6 @@ Halo 4 Ravine / Haven).
 | `crates/hms-app` | The application: egui/eframe UI, scene, Forge editor, scripting, headless renders |
 | `crates/hms-render` | wgpu renderer and WGSL shaders |
 | `crates/hms-native` | FFI to the C++ map parser |
-| `crates/hms-ipc`, `crates/hms-inject` | Optional Windows-only live-game bridge (`injection` feature; not built by default) |
 | `crates/hms-mcp` | Model Context Protocol bridge to the app's script server |
 | `native/` | The C++ map parser (`libhalomapstudio.so` / `HaloMapStudioDLL.dll`): BSP, render-model, bitmap, lightmap and scenario tag decoders |
 | `docs/` | User guide (GitHub Pages) |
@@ -87,7 +86,7 @@ Copyright © 2026 Sopitive.
 
 ## Third-party software
 
-The native parser vendors **MinHook** (BSD 2-Clause), **libdeflate** (MIT) and
+The native parser vendors **libdeflate** (MIT) and
 **miniz** (MIT). The Rust crates build on **wgpu**, **egui / eframe**, **glam**,
 **rayon**, **serde**, **png**, **half**, **bytemuck**, **rfd**, **memmap2**,
 **miniz_oxide**, **libloading** and the **windows** crate, among others — all

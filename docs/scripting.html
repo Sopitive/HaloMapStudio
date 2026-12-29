@@ -128,6 +128,12 @@ set selection &lt;field&gt; &lt;value&gt;      # every selected object (aliases:
 <tr><td><code>label</code></td><td>text</td><td>Forge label (rest of the line)</td></tr>
 <tr><td><code>spawnseq</code> (<code>spawn_seq</code>)</td><td>integer</td><td>Spawn sequence</td></tr>
 <tr><td><code>scale</code></td><td>number</td><td>Sets label <code>scale</code> and encodes the multiplier into the spawn sequence (X330 convention)</td></tr>
+<tr><td><code>physics</code></td><td>normal, fixed, phased</td><td>Reach placement physics. Use normal for drivable vehicles. The standalone <code>physics on</code> command controls the view overlay.</td></tr>
+<tr><td><code>symmetry</code></td><td>both, never, symmetric, asymmetric</td><td>Gametype visibility</td></tr>
+<tr><td><code>at_start</code>, <code>hide_unless_required</code>, <code>shortcut</code>, <code>unique_spawn</code></td><td>on, off</td><td>Change individual placement flags</td></tr>
+<tr><td><code>placement</code></td><td>0 … 255</td><td>Replace the entire Reach placement byte, including physics and symmetry</td></tr>
+<tr><td><code>clips</code>, <code>channel</code>, <code>passability</code>, <code>location_name</code></td><td>0 … 255, 0 … 31, 0 … 31, −1 … 255</td><td>Weapon (type 1), teleporter (types 12–14), or location (type 19) fields. Set the appropriate type first.</td></tr>
+<tr><td><code>parent</code></td><td>−1 … 650</td><td>Source slot from <code>get</code>, or −1 to clear</td></tr>
 <tr><td><code>cached_type</code> (<code>cachedtype</code>)</td><td>0 … 31</td><td>Engine object kind</td></tr>
 <tr><td><code>respawn</code></td><td>integer</td><td>Respawn seconds</td></tr>
 <tr><td><code>shape</code> (<code>boundary</code>)</td><td><code>none</code> <code>sphere</code> <code>cylinder</code> <code>box</code></td><td>Boundary shape</td></tr>
@@ -297,7 +303,7 @@ captures are complete either way.</p>
 <tr><td><code>camera lookat X Y Z</code> (<code>look</code>)</td><td>Aim at a point.</td></tr>
 <tr><td><code>camera nudge DX DY DZ</code> (<code>by</code>)</td><td>Move by a delta.</td></tr>
 <tr><td><code>camera spawn</code></td><td>The variant's spawn camera (its spawning camera if it has one, else an initial spawn point).</td></tr>
-<tr><td><code>camera frame</code></td><td>Frame the placed objects (or the whole scene).</td></tr>
+<tr><td><code>camera frame</code></td><td>Frame the placed objects (or the whole scene); in the GUI, the selection if there is one.</td></tr>
 <tr><td><code>camera get</code> (<code>pos</code>)</td><td>Print <code>camera pos x y z  yaw d°  pitch d°  fly N</code>.</td></tr>
 <tr><td><code>camera orbit &lt;datum | selection | X Y Z&gt; [dist=12] [yaw=45] [pitch=−25]</code></td><td>Put the camera <em>dist</em> units from the target at the given yaw/pitch (degrees), looking at it. (Headless: no <code>selection</code> target.)</td></tr>
 <tr><td><code>camera standoff [N]</code> (<code>unstick</code>, <code>push</code>) <span class="tag">GUI only</span></td><td>Push the camera until nothing solid is within <em>N</em> units (default: the Camera stand-off setting, 2.0).</td></tr>
@@ -326,7 +332,7 @@ captures are complete either way.</p>
 <h2 id="query">Queries</h2>
 <div class="tablewrap"><table>
 <tr><th>Command</th><th>Output</th></tr>
-<tr><td><code>list palette [filter]</code> (<code>pal</code>)</td><td><code>N palette objects:</code> then <code>  #idx  name</code> lines (truncated after 200 in the GUI, 400 headless).</td></tr>
+<tr><td><code>list palette [filter]</code> (<code>pal</code>)</td><td><code>N palette objects:</code> then indices and names. Reach includes unscaled local render size and min/max offsets from the pivot in XYZ world units. Hidden marker meshes can differ from collision bounds.</td></tr>
 <tr><td><code>list objects [type t] [name s] [label s]</code> (also plain <code>list</code>, <code>objects</code>)</td><td><code>N objects:</code> then <code>  0xDATUM  (x,y,z)  type=N  name  [label]</code>. The map's own scenery appears as <code>0xE0xxxxxx</code> entries headless. (Headless: name/label filters are not applied.)</td></tr>
 <tr><td><code>list types</code></td><td>Distinct object types with counts.</td></tr>
 <tr><td><code>list maps [filter]</code></td><td><code>  [stk|mod] id=0x…  label</code> for each detected map.</td></tr>

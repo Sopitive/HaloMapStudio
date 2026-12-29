@@ -153,9 +153,3 @@ EXPORTS
     ZH_SKY_GetRenderModelTagId
     ZH_SKY_GetSkyCount
     ZH_SKY_GetSkyTagId
-
-    ; ---- Injection-side (Windows only; the DLL hosts these when injected into MCC) ----
-    ; Kill-volume / soft-ceiling bypass toggle, driven in-process via GetProcAddress.
-    HaloMapStudio_ForgeBarrier_SetEnabled
-    HaloMapStudio_ForgeBarrier_IsDisabled
-    HaloMapStudio_ForgeBarrier_Tick

@@ -5,7 +5,7 @@
 .DESCRIPTION
   1. checks the prerequisites and stops at the first missing one with the command that fixes it,
   2. builds the native map-parser library HaloMapStudioDLL.dll with MSBuild
-     (native\HaloMapStudioNative.sln, Release|x64, vendored MinHook / libdeflate / miniz),
+     (native\HaloMapStudioNative.sln, Release|x64, vendored libdeflate / miniz),
   3. builds hms-app.exe with `cargo build --release --locked -p hms-app`,
   4. assembles dist\windows-x64\ (the same file set as the release zip),
   5. with -Package, also writes dist\release\HaloMapStudio-<version>-windows-x64.zip (+ .sha256).
@@ -120,8 +120,6 @@ $required = @(
     'native\MccMapStudioDLL\miniz.c',
     'native\MccMapStudioDLL\libdeflate\lib\deflate_decompress.c',
     'native\MccMapStudioDLL\libdeflate\libdeflate.h',
-    'native\packages\minhook.1.3.3\lib\native\include\MinHook.h',
-    'native\packages\minhook.1.3.3\lib\native\src\hook.c',
     'crates\hms-app\Cargo.toml',
     'dist\README.md', 'LICENSE.md', 'COMMERCIAL-LICENSE.md', 'THIRD-PARTY-NOTICES.md'
 )
@@ -131,7 +129,7 @@ if ($missing.Count -gt 0) {
         'Clone the repository with git (do not use a partial download):',
         '  git config --global core.longpaths true',
         '  git clone <repository url>',
-        'No submodules are used: libdeflate, MinHook and miniz are vendored under native\.')
+        'No submodules are used: libdeflate and miniz are vendored under native\.')
 }
 if ($Repo.Length -gt 90) {
     Warn "the repository path is long ($($Repo.Length) chars). If the build fails with 'path too long', move the folder closer to the drive root (for example C:\src\hms) and run  git config --global core.longpaths true"

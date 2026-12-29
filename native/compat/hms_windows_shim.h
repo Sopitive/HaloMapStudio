@@ -7,10 +7,7 @@
 // and this file is never compiled; on Linux the build adds `native/compat` to
 // the include path so `#include <windows.h>` lands on our shim instead.
 //
-// Only the surface the OFFLINE PARSERS actually use is provided. The live-game
-// hooking translation units (Forge*, FramePumpHook, *Snapshot) are excluded
-// from the Linux build entirely, so their much larger Win32 surface is absent
-// by design rather than stubbed.
+// Only the surface the offline parsers actually use is provided.
 // =============================================================================
 #pragma once
 #ifdef _WIN32

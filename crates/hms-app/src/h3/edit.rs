@@ -1,7 +1,7 @@
 //! Halo 3 editor records: the map variant's placed objects <-> editor objects, and the save
 //! list. #h3-edit
 //!
-//! The shared editor surface (`hms_ipc::ObjectInfo` + main.rs `ObjMeta`) carries the pose and
+//! The shared editor surface (`crate::objinfo::ObjectInfo` + main.rs `ObjMeta`) carries the pose and
 //! the few shared fields (team, spawn time, type, boundary); everything else of a Halo 3 record
 //! (`mvar::H3VariantObject`: slot flags, engine flags, shared storage, parent, the raw quanta)
 //! stays in the datum's SOURCE record (`App.h3_edit.src`) and is copied back on save, so an
@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 
 use super::cache::H3Cache;
 use super::mvar::{quota_tag, H3Variant, H3VariantObject, H3_SLOTS};
@@ -114,7 +114,7 @@ pub fn new_placement_meta(it: &H3PaletteItem) -> H3ObjMeta {
 pub fn forge_cost(quotas: &[super::mvar::H3Quota], records: &[H3VariantObject]) -> f32 {
     records.iter().filter(|r| r.placed && r.flags & SLOT_SCENARIO == 0)
         .filter_map(|r| usize::try_from(r.quota).ok().and_then(|q| quotas.get(q)))
-        .map(|q| q.price).sum()
+        .map(|q| q.price.max(0.0)).sum()
 }
 
 /// (used, capacity) of the slots Forge placements can take: the variant holds `H3_SLOTS` and the
@@ -489,6 +489,48 @@ mod tests {
         assert_eq!(v3.quotas[added.quota as usize].definition, items[w].definition);
         assert_eq!(report3.unsaveable, 0);
         eprintln!("editor round trip: {} objects, {} kept; moved slot {slot0}; new weapon in slot {} quota {} ({} quotas added)", set.objects.len(), set.kept.len(), added.slot, added.quota, report3.quotas_added);
+    }
+
+    /// Objects from outside the Forge palette save and read back as themselves: an in-range entry of
+    /// a scenario palette and an out-of-range index alike, on unpriced quotas that leave the budget
+    /// alone. With HMS_H3_EXTRA_OUT=<file> the variant is also written there, to try in the game.
+    #[test]
+    fn objects_outside_the_forge_palette_save_and_read_back() {
+        use super::super::palette::{palette, CATEGORY_BEYOND_PALETTE, CATEGORY_MAP_OBJECTS};
+        let Some(c) = maps_dir().map(|d| d.join("guardian.map")).filter(|p| p.is_file()).and_then(|p| H3Cache::open(&p).ok()) else { return };
+        let Some(f) = shipped_variants().into_iter().find(|p| p.file_name().map_or(false, |n| n.to_string_lossy().eq_ignore_ascii_case("h3_hardcoreGuardian.mvar"))) else { return };
+        let v = parse_h3_variant(&f).unwrap();
+        let items = palette(&c);
+        let mut rows: Vec<usize> = items.iter().filter(|it| it.block == CATEGORY_MAP_OBJECTS && it.mode_tag.is_some()).map(|it| it.index).take(12).collect();
+        rows.extend(items.iter().find(|it| it.block == CATEGORY_BEYOND_PALETTE).map(|it| it.index));
+        assert!(rows.len() > 1 && items[*rows.last().unwrap()].block == CATEGORY_BEYOND_PALETTE, "guardian offers both kinds");
+        // keep the whole variant and set the new objects down where its own objects stand
+        let spots: Vec<[f32; 3]> = v.placed().map(|o| [o.pos[0], o.pos[1], o.pos[2] + 0.5]).collect();
+        let mut live = Vec::new();
+        let mut meta: HashMap<u32, H3LiveMeta> = HashMap::new();
+        for (k, &row) in rows.iter().enumerate() {
+            let datum = 0xD800_0000 + k as u32;
+            live.push(ObjectInfo { datum, type_sig: 0, sig0: 0, sig1: 0, pos: spots[k * spots.len() / rows.len()], health: 1.0, shield: 1.0, mode_tag: 0,
+                fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: h3_tag(items[row].tag), variant_name_sid: 0 });
+            meta.insert(datum, H3LiveMeta { team: super::super::palette::TEAM_NEUTRAL, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(row), shared_storage: None, mp_bits: None, engine: None });
+        }
+        let (v2, list, report) = build_h3_save_list(&v, &items, &HashMap::new(), &live, &[], &v.objects, &[], &meta, false);
+        assert_eq!((report.unsaveable, report.over_slot_cap), (0, 0));
+        let data = crate::mvar::read_expanded(&f).unwrap();
+        let bytes = super::super::mvar::rebuild_h3_file(&data, &v2, &list, None).unwrap();
+        let (body, _, _) = super::super::mvar::blf_h3_mvar_chunk(&bytes).unwrap();
+        let back = super::super::mvar::parse_h3_payload(body).unwrap();
+        for (o, &row) in live.iter().zip(&rows) {
+            let hit = back.placed().filter(|r| (0..3).all(|k| (r.pos[k] - o.pos[k]).abs() < 5e-3))
+                .any(|r| { let q = back.quota_of(r).unwrap(); quota_tag(&c, q) == Some(items[row].tag) && q.price == -1.0 && q.maximum_allowed == 255 });
+            assert!(hit, "{} did not come back", items[row].name);
+        }
+        assert_eq!(back.placed().count(), v.placed().count() + rows.len());
+        assert_eq!(back.spent_budget, v.spent_budget, "an unpriced object changed the budget");
+        if let Ok(p) = std::env::var("HMS_H3_EXTRA_OUT") {
+            std::fs::write(&p, &bytes).unwrap();
+            for (o, &row) in live.iter().zip(&rows) { eprintln!("PLACED {:<46} {:#x} at {:.1?}", items[row].name, items[row].definition, o.pos); }
+        }
     }
 
     /// #h3-place The BLANK CANVAS a bare Halo 3 map now gets: one of the map's shipped variants

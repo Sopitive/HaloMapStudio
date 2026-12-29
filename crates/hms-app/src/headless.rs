@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use eframe::wgpu;
 use glam::Vec3;
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_native::NativeDll;
 use hms_render::{Camera, SceneRenderer};
 

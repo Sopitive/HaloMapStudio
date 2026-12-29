@@ -19,7 +19,7 @@
 //! object's multiplayer block.
 
 use super::cache::H3Cache;
-use super::mvar::{H3Quota, H3VariantObject, QuotaSource, SANDBOX_ELEM, SANDBOX_OFF_MAX, SANDBOX_OFF_PRICE, SANDBOX_PALETTES};
+use super::mvar::{scenario_palette, scenario_palette_ref, H3Quota, H3VariantObject, SANDBOX_ELEM, SANDBOX_OFF_MAX, SANDBOX_OFF_PRICE, SANDBOX_PALETTES};
 use crate::h4::cache::ByteRead;
 
 pub const OFF_OBJE_MULTIPLAYER: usize = 0xE0;
@@ -34,6 +34,17 @@ pub const ALL_ENGINES: u16 = 0x3FF;
 pub const TEAM_NEUTRAL: u8 = 8;
 
 pub const CATEGORY_NAMES: [&str; 7] = ["Vehicles", "Weapons", "Equipment", "Scenery", "Teleporters", "Goal Objects", "Spawning"];
+
+/// Rows the Forge menu does not offer. The category index follows the seven sandbox blocks.
+pub const CATEGORY_MAP_OBJECTS: usize = 7;
+pub const CATEGORY_BEYOND_PALETTE: usize = 8;
+pub const EXTRA_CATEGORY_NAMES: [&str; 2] = ["Map objects (not in Forge)", "Beyond the palette (experimental)"];
+/// Price / maximum of a quota that names a scenario palette: what every shipped one carries.
+pub const SCENARIO_QUOTA_PRICE: f32 = -1.0;
+pub const SCENARIO_QUOTA_MAX: i32 = 255;
+/// Object classes offered from outside the sandbox palette (projectiles and effects are left out:
+/// they are not objects that stay where they are placed).
+const EXTRA_CLASSES: [&[u8; 4]; 10] = [b"scen", b"bloc", b"vehi", b"weap", b"eqip", b"mach", b"ctrl", b"bipd", b"gint", b"crea"];
 
 /// An object's multiplayer-object block (what a fresh placement copies).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -67,7 +78,8 @@ pub fn mp_defaults(c: &H3Cache, obje: usize) -> Option<H3MpDefaults> {
 pub struct H3PaletteItem {
     /// Row index (the `static_palette` position).
     pub index: usize,
-    /// Sandbox block (0..7) and entry index within it.
+    /// Category (0..7 = the sandbox block, then `CATEGORY_MAP_OBJECTS` / `CATEGORY_BEYOND_PALETTE`)
+    /// and the entry index within the palette it is read from.
     pub block: usize,
     pub entry: usize,
     /// The quota `definition` of this row (`(block + 1) << 16 | entry`).
@@ -112,15 +124,60 @@ pub fn palette(c: &H3Cache) -> Vec<H3PaletteItem> {
             });
         }
     }
+    extra_rows(c, sm, &mut out);
     out
 }
 
-/// Row index of the quota a placed object came from (None for a scenario-owned quota).
-pub fn item_of_quota(items: &[H3PaletteItem], q: &H3Quota) -> Option<usize> {
-    match q.source()? {
-        QuotaSource::Sandbox(b) => items.iter().position(|it| it.block == b && it.entry == q.index()),
-        QuotaSource::Scenario(_) => None,
+/// The placeable objects outside the sandbox palette, appended after its rows.
+///
+/// A quota of kind 8..=12 names an entry of one of the scenario's OWN object palettes, and the game
+/// spawns those like any other (Foundry's crates are placed this way in shipped files). The lookup
+/// (halo3.dll sub_1800B7598) is `palette base + (i16)index * 16` with NO comparison against the
+/// palette's count, so an index outside the palette reads whatever tag reference lies there: every
+/// aligned object reference within +-512 KiB of a scenario palette is reachable too. Each tag is
+/// listed once, by the in-range entry when there is one, else by the nearest out-of-range index.
+fn extra_rows(c: &H3Cache, sm: usize, out: &mut Vec<H3PaletteItem>) {
+    use std::collections::{BTreeMap, HashSet};
+    let mut seen: HashSet<usize> = out.iter().map(|it| it.tag).collect();
+    let usable = |t: usize| c.tag_class(t).map_or(false, |k| EXTRA_CLASSES.iter().any(|e| **e == k)) && c.tag_meta(t).is_some();
+    let push = |out: &mut Vec<H3PaletteItem>, category: usize, kind: u32, index: i16, tag: usize| {
+        let class = c.tag_class(tag).unwrap_or_default();
+        let leaf = c.tag_name(tag).rsplit('\\').next().unwrap_or("");
+        out.push(H3PaletteItem {
+            index: out.len(), block: category, entry: index as u16 as usize, definition: kind << 16 | index as u16 as u32, tag,
+            mode_tag: super::objects::model_of(c, tag), name: format!("{leaf} [{}]", String::from_utf8_lossy(&class)),
+            category: EXTRA_CATEGORY_NAMES[category - CATEGORY_MAP_OBJECTS],
+            price: SCENARIO_QUOTA_PRICE, max_allowed: SCENARIO_QUOTA_MAX, mp: mp_defaults(c, tag),
+        });
+    };
+    let mut bases: Vec<(u32, usize)> = Vec::new();
+    for kind in 8..=12u32 {
+        let Some((n, base)) = scenario_palette(c, sm, kind) else { continue };
+        bases.push((kind, base));
+        for i in 0..n.min(i16::MAX as usize) {
+            let Some((_, tag)) = c.tag_ref(base + i * super::objects::PALETTE_ELEM) else { continue };
+            if usable(tag) && seen.insert(tag) { push(out, CATEGORY_MAP_OBJECTS, kind, i as i16, tag); }
+        }
     }
+    // tag -> (distance, kind, index) of its nearest out-of-range reference
+    let mut beyond: BTreeMap<usize, (u16, u32, i16)> = BTreeMap::new();
+    for &(kind, base) in &bases {
+        for i in i16::MIN..=i16::MAX {
+            if i == -1 { continue; } // the game reads -1 as "no entry"
+            let Some(tag) = scenario_palette_ref(c, base, i) else { continue };
+            if seen.contains(&tag) || !usable(tag) { continue; }
+            let hit = (i.unsigned_abs(), kind, i);
+            beyond.entry(tag).and_modify(|b| if hit < *b { *b = hit }).or_insert(hit);
+        }
+    }
+    let mut beyond: Vec<_> = beyond.into_iter().collect();
+    beyond.sort_by(|a, b| (c.tag_class(a.0), c.tag_name(a.0)).cmp(&(c.tag_class(b.0), c.tag_name(b.0))));
+    for (tag, (_, kind, i)) in beyond { push(out, CATEGORY_BEYOND_PALETTE, kind, i, tag); }
+}
+
+/// Row index of the quota a placed object came from (None when it names nothing placeable).
+pub fn item_of_quota(items: &[H3PaletteItem], q: &H3Quota) -> Option<usize> {
+    items.iter().position(|it| it.definition == q.definition)
 }
 
 /// A NEW placement of `item` at `pos` (world), facing +X, up +Z, quota `quota_index`, in slot
@@ -153,7 +210,8 @@ mod tests {
         let items = palette(&c);
         assert!(items.len() >= 90, "{} rows", items.len());
         let cats: Vec<&str> = { let mut v = Vec::new(); for it in &items { if v.last() != Some(&it.category) { v.push(it.category); } } v };
-        assert_eq!(cats, CATEGORY_NAMES.to_vec());
+        assert_eq!(cats[..7], CATEGORY_NAMES);
+        assert!(cats[7..].iter().all(|k| EXTRA_CATEGORY_NAMES.contains(k)), "{cats:?}");
         assert!(items.iter().all(|it| !it.name.is_empty()));
         let with_model = items.iter().filter(|it| it.mode_tag.is_some()).count();
         eprintln!("guardian palette: {} rows, {with_model} with a model; first rows {:?}", items.len(), items.iter().take(6).map(|it| format!("{}:{} ${} max {} type {}", it.category, it.name, it.price, it.max_allowed, it.object_type())).collect::<Vec<_>>());
@@ -173,6 +231,31 @@ mod tests {
         }
         eprintln!("guardian MLG placed vs tag defaults: {checked} checked, type {type_ok}, shape {shape_ok}, spawn time {time_ok}");
         assert!(checked > 50 && type_ok == checked, "object type is the tag's on every placement");
+    }
+
+    /// Every extra row, on every installed map, resolves through the variant reader to the tag it
+    /// was listed for, is not a Forge row, and never uses the reserved index -1.
+    #[test]
+    fn extra_rows_resolve_to_their_tag() {
+        let (mut maps, mut own, mut beyond) = (0, 0, 0);
+        for p in super::super::cache::installed_caches() {
+            let Ok(c) = H3Cache::open(&p) else { continue };
+            let items = palette(&c);
+            let forge: std::collections::HashSet<usize> = items.iter().filter(|it| it.block < 7).map(|it| it.tag).collect();
+            let (mut a, mut b) = (0, 0);
+            for it in items.iter().filter(|it| it.block >= 7) {
+                assert_eq!(super::super::mvar::quota_tag(&c, &it.quota()), Some(it.tag), "{}: {}", p.display(), it.name);
+                assert!(!forge.contains(&it.tag) && it.definition & 0xFFFF != 0xFFFF);
+                assert_eq!(item_of_quota(&items, &it.quota()), Some(it.index));
+                if it.block == CATEGORY_MAP_OBJECTS { a += 1 } else { b += 1 }
+            }
+            let classes = items.iter().filter(|it| it.block == CATEGORY_BEYOND_PALETTE).fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, it| { *m.entry(String::from_utf8_lossy(&c.tag_class(it.tag).unwrap()).into()).or_default() += 1; m });
+            eprintln!("EXTRA {:<22} forge {:>4}  map objects {a:>4}  beyond {b:>4} {classes:?}", p.file_name().unwrap().to_string_lossy(), forge.len());
+            maps += 1; own += a; beyond += b;
+        }
+        if maps == 0 { return; }
+        assert!(own > 0, "no map offers its own objects");
+        eprintln!("EXTRA {maps} maps: {own} map objects, {beyond} beyond the palette");
     }
 
     /// Probe (print-only, #[ignore]): palette row names against their multiplayer object type, to

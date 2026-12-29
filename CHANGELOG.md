@@ -10,9 +10,68 @@ second bullet.
 
 ---
 
-## not yet released
+## 1.8.1 -- not yet released
+- Headless Reach render-geometry packer (`hms-app --geom verify|repack|room|optimise <map> [--json]`): decodes a level's BSP geometry (world and rigid sections), re-packs it into the engine's vertex/index buffers, control block and fixups, writes it into a NEW copy of the map (page re-deflated, row CRC/SHA-1, hashes refreshed) and re-verifies it; stock geometry round-trips bit-exactly through HMS's own decoder (sword_slayer 4,324 meshes, forge_halo 2,775 meshes), `room` writes a synthetic closed room as a decoder-level fixture (not a loadable level), `optimise` measures vertex-cache order, vertex weld and strips. Nothing loaded in MCC yet. `hms-app --cache` gained page-level library calls (replace/grow page, de-duplicate identical pages) and a `segments` verifier check.
+- Headless exact lightmap bake (`hms-app --lightmap compare|gates|bake <scenario_lightmap_bsp_data tag>`): bakes a loose-tag level (sky list, analytic sun, omni lights, bounce) with the Tool's radiometric conventions on the CPU and compares every texel with the shipped atlas; the `box` level matches within 1 % median overall and the gate set fails when a convention is broken (library: `hms-render::lightbake_exact`). Not wired into the editor yet.
+- Headless Reach collision builder and oracle (`hms-app --coll verify|build|query|mopp-stock <map|mesh.obj> [--json]`, new `hms-collision` crate): turns a closed triangle mesh into the engine's collision BSP resource (planes, bsp3d nodes, leaves, bsp2d, surfaces, edges, vertices; small and large formats) plus a MOPP code object, about 8 s per million triangles on 8 threads; `verify` rebuilds the STOCK collision of any shipped map from its own triangles and compares 100,000 ray and point queries per BSP against the stock structure (22 BSPs of 7 maps: 0.15 % of rays differ, 0.066 % with the rebuilt BSP wrong versus brute force) and runs the stock and the encoded MOPP through ports of the game's AABB and sphere MOPP VMs (0 missed keys on every BSP; the encoded MOPP is 30 to 90 % smaller than the shipped one). Nothing has been loaded in MCC yet, so a built level is not claimed playable.
 
-(nothing yet -- 1.8.0 is the current release line; its entries are in `docs/changelog.html` and `dist/release/RELEASE-NOTES-1.8.0.md`.)
+### Added
+- **Read-only scenario inspector for Halo: Reach cache `.map` files (`hms-app --scn list|get|objects|lights`, plus `scn_list` / `scn_get` / `scn_objects` / `scn_lights` in `hms-mcp`).**
+  Reads the map's scenario tag as typed, named data: `list` shows all 128 blocks with count, element size and whether each is authored, derived or passthrough
+  (`--check` also proves every array sits inside its tag buffer and none overlap), `get <block>[idx] [--field object data.position]` prints any element with tag
+  references resolved to tag names and string ids to text, `objects` lists every placement (scenery, crates, weapons, vehicles ...) with position, rotation and flags,
+  `lights` lists the light placements. Opens a 330 MB map in milliseconds. Read-only; scenario editing is a later stage.
+- **Headless reader for Halo: Reach loose source tags (`hms-app --tag dump|verify|layout|survey`, plus `tag_dump` / `tag_verify` / `tag_layout` in `hms-mcp`).**
+  Reads the `.scenario`, `.scenario_structure_bsp`, shader, bitmap ... files Sapien and the Tool work from, using the layout each file carries
+  (no definitions needed): `dump` prints any sub-tree as JSON (`--path scenery[3]/object data`), `verify` checks every byte of the file is accounted for
+  and that re-emitting the data from the decoded tree reproduces it, `survey` does that for a whole list of tags in parallel. The 15,286-tag
+  Forge World set (3.5 GB) parses in a few seconds. Read-only; there is no tag writer yet.
+- **Headless Halo: Reach cache `.map` verifier and same-size patcher (`hms-app --cache ...`, plus `cache_verify` / `cache_rewrite` / `cache_peek` tools in `hms-mcp`).**
+  `--cache verify <map> [--json]` recomputes the file size, section layout, the three header / tag-memory SHA-1s, the string index and
+  every own resource page's inflate size, CRC-32 and SHA-1s and prints PASS/FAIL per check; `--cache rewrite <in> <out> [--patch ...]` writes a
+  NEW file (never an existing one, never inside a game install unless `--allow-game-dir`), optionally with named same-size tag edits that must
+  state the expected old value, refreshes only the hashes the edit affects, zeroes the key id and signature (Workshop shape) and re-verifies the
+  output. No window, GPU or editor is needed. Whether MCC accepts a rewritten file has not been tested.
+- **A recording MCC is still writing can be read on Windows with administrator rights.** On Windows MCC
+  holds the in-progress `.temp` with a share mode that forbids every reader (error 32), so 1.8.0
+  could not open it however it asked. When that happens and HMS is not elevated, the status bar now
+  says "MCC has this recording open; reading it live needs administrator rights" and offers
+  **Relaunch as administrator** (nothing is elevated unless you click it; HMS restarts and reopens that
+  film via a new `--open-film <path>` argument). Elevated, HMS makes a Volume Shadow Copy snapshot of
+  the film's drive and reads the `.temp` from it, labelled "snapshot, may lag the game" because a
+  snapshot only holds what MCC had already written; while following, a fresh snapshot replaces the
+  last every few seconds. At most one snapshot exists, it is deleted when you leave the film, when MCC
+  finalises it, and on exit, and the ids are listed in `film_vss_ledger.txt` so a crash's leftovers
+  are deleted at the next elevated start. If the snapshot fails, the message gives the specific reason
+  (network drive, not NTFS, shadow copy service off, access denied) next to the old advice to wait for
+  the `.mov`; every step is in `film_open.log` (file names only). **Not yet run on a real Windows
+  machine.**
+
+- **Halo 3: place objects that are not in the Forge palette (experimental).** The palette has two new categories.
+  "Map objects (not in Forge)" lists what the map itself uses (scenery, crates, weapons, vehicles, equipment);
+  "Beyond the palette" lists further objects (machines, controls, creatures) the game can be pointed at because it
+  does not check the index. They save into an ordinary `.mvar`, cost no budget, and depend on the exact map file.
+  **Not yet tried in the game.**
+
+### Fixed
+- **Objects could be missing when a map was driven by a script or the MCP server.** The first models decoded after
+  opening a map were read by several threads while the map's resource table was still being filled in; the ones that
+  lost the race failed to decode and stayed invisible until the map was reopened (up to 33 of 68 models in one test).
+- **Saving a Reach variant could attach an object to the wrong parent.** Parent links are slot numbers, and the save
+  treated them as positions in the object list, which differs once the file has an empty slot.
+- **File > New no longer carries over hidden objects from the variant that was open before it.**
+
+### Removed
+- **All live-game injection and hooking code: Halo Map Studio works on files only.** The `hms-inject` and `hms-ipc`
+  crates, the `injection` cargo feature of `hms-app`, and every code path that talked to a running MCC are gone, along
+  with the vendored MinHook library (`native/packages/minhook.1.3.3`) and the injection half of the native DLL
+  (frame-pump hook, Forge budget / kill-volume bypass, the object / palette / pose / map-info shared-memory snapshots,
+  live spawn and edit). The DLL is now purely the map parser (`ZH_*` exports); `HaloMapStudioDLL.def` lost the three
+  `HaloMapStudio_ForgeBarrier_*` injection exports. Nothing a released build did changes: the default build already
+  had none of this compiled in. The placed-object record (`ObjectInfo`) moved into `hms-app` (`objinfo.rs`). The
+  GUI `camera frame` script verb now frames the selection (or the placed objects) instead of the live player.
+
+1.8.0 is the previous release; its entries are in `docs/changelog.html` and `dist/release/RELEASE-NOTES-1.8.0.md`.
 
 ---
 

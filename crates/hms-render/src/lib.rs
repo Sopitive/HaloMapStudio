@@ -16,6 +16,7 @@ pub mod gputimer; // per-pass GPU timestamp timing (measurement only; off by def
 pub mod quality; // runtime render-quality knobs (Settings ▸ Graphics)
 mod flat; // the FLAT / white-mesh view (unlit clay + depth outline, no textures/post)
 pub mod lightbake_gpu;
+pub mod lightbake_exact; // #lm-parity  the Tool's lightmapper expected value on the CPU + atlas codec + compare metrics
 pub mod rtgi;
 #[cfg(test)]
 mod rtgi_gpu_tests; // the probe update run on a software (llvmpipe) adapter: no GPU, no window

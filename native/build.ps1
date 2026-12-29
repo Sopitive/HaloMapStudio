@@ -1,7 +1,7 @@
 # Builds the native HaloMapStudioDLL and stages it next to the Rust binaries.
 #
-# Self-contained: everything this needs (source, vendored MinHook under
-# packages\, vendored libdeflate under MccMapStudioDLL\libdeflate\) lives in
+# Self-contained: everything this needs (source, vendored libdeflate under
+# MccMapStudioDLL\libdeflate\, miniz) lives in
 # this native\ tree. On Linux use build-windows.sh (clang-cl + lld-link) instead.
 #
 # Usage:   pwsh native\build.ps1            # Release (default)

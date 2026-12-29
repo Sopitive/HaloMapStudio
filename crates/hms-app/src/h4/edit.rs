@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 
 use super::cache::H4Cache;
 use super::mvar::{H4PaletteEntry, H4PlacedObject, H4Shape, H4TypeData, H4Variant, H4VariantStats, H4_SLOTS, NEW_SLOT};

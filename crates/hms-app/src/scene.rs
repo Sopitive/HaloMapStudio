@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable}; // Disk cache: Pod/Zeroable derives + zeroed for byte (de)serialize
 use eframe::wgpu;
 use glam::{Mat4, Vec3, Vec4};
-use hms_ipc::ObjectInfo;
+use crate::objinfo::ObjectInfo;
 use hms_native::{BspHandle, CacheHandle, NativeDll};
 use hms_render::{GpuMesh, LightmapInputs, MeshRenderer, MeshVertex};
 
@@ -12494,6 +12494,19 @@ impl SceneController {
         }
         info.model_tris = info.parts.iter().map(|p| p.tris.len()).sum();
         info
+    }
+
+    /// Local, unscaled model bounds relative to the placement origin. The editor may still
+    /// be warming the palette, so fall back to a CPU vertex measurement on a cache miss.
+    pub fn palette_size(&self, mode: u32) -> String {
+        let bounds = match self.geom_cache.get(&mode) {
+            Some(Some(d)) if !d.indices.is_empty() => Some((d.min, d.max)),
+            _ => self.cache.and_then(|cache| crate::reach_actor::measured_model_bounds(&self.native, cache, mode)),
+        };
+        let Some((lo, hi)) = bounds else { return "size=unavailable".into() };
+        let size = hi - lo;
+        format!("size=({:.4},{:.4},{:.4}) min=({:.4},{:.4},{:.4}) max=({:.4},{:.4},{:.4})",
+            size.x,size.y,size.z,lo.x,lo.y,lo.z,hi.x,hi.y,hi.z)
     }
 
     /// Gates: the decoded render model's local bounds (after `predecode_tags`), the box the pick
@@ -29845,3 +29858,8 @@ mod obj_diag_tests {
         assert!(src.contains("^ transform_sig ^ diag_sig;"), "switches not part of the object rebuild signature");
     }
 }
+
+// #relight-proto  research prototype (test-only): re-bake one stock BSP lightmap offline, compare with the shipped atlas.
+#[cfg(test)]
+#[path = "relight_proto.rs"]
+mod relight_proto;
