@@ -4780,7 +4780,7 @@ impl MapFn {
     /// constant; 2 = lerp(c0 @+4, c3 @+0x10, f); 3 = two segments over c0, c1 @+8, c3 (seg = floor(2f));
     /// 4 = three segments over the consecutive c0..c3 (seg = floor(3f), clamped to 2). Slots are packed
     /// argb8 (low byte = blue), /255 = the linear value. None for scalar blobs.
-    fn decode_color_at(b: &[u8], f: f32) -> Option<[f32; 3]> {
+    pub(crate) fn decode_color_at(b: &[u8], f: f32) -> Option<[f32; 3]> {
         if b.len() < 0x14 || b[2] == 0 { return None; }
         let argb = |o: usize| { let v = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]); [((v >> 16) & 0xff) as f32 / 255.0, ((v >> 8) & 0xff) as f32 / 255.0, (v & 0xff) as f32 / 255.0] };
         let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };

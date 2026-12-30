@@ -347,7 +347,7 @@ pub struct WaterParams {
     ///   [4] = their scroll (uv/s)
     ///   [5] = (wave_visual_damping_distance, displacement_range_z, foam option, bankalpha option)
     ///   [6] = (global_shape option, globalshape_infuence_depth, lightmap bound, 0)
-    pub h3: [[f32; 4]; 7],
+    pub h3: [[f32; 4]; 8],
 }
 
 impl Default for WaterParams {
@@ -379,7 +379,7 @@ impl Default for WaterParams {
             // texture watercolor, static reflection, dynamic refraction, no foam = the Forge
             // ocean's categories, the safest default when the template name does not resolve.
             cat: [1.0, 1.0, 1.0, 0.0],
-            h3: [[0.0; 4]; 7],
+            h3: [[0.0; 4]; 8],
         }
     }
 }
@@ -456,6 +456,8 @@ pub struct GpuMesh {
     /// Built by upload_terrain_mesh (terrain pipeline + bind group); draw() skips it,
     /// draw_terrain() draws only these - lets terrain-shaded OBJECTS ride in dynamic_meshes.
     pub is_terrain: bool,
+    /// Halo 3 water: reads the scene colour copy to refract the bed.
+    pub refracts: bool,
     /// false → skipped by the shadow (caster) pass. Objects honour their obje
     /// lightmap_shadow_mode (most Forge pieces are 'default/never' and cast nothing in the engine).
     pub casts_shadow: bool,
@@ -2550,6 +2552,7 @@ impl MeshRenderer {
             casts_shadow: true,
             h4_caster: false,
             is_terrain: false,
+            refracts: false,
             inst_raw: inst_raw_keep,
             vbuf,
             ibuf,
@@ -2993,6 +2996,7 @@ impl MeshRenderer {
             casts_shadow: true,
             h4_caster: false,
             is_terrain: true,
+            refracts: false,
             inst_raw: Vec::new(),
             vbuf,
             ibuf,
@@ -3103,6 +3107,7 @@ impl MeshRenderer {
             casts_shadow: true,
             h4_caster: false,
             is_terrain: false,
+            refracts: params.h3[0][0] > 0.5,
             inst_raw: Vec::new(),
             vbuf,
             ibuf,
@@ -5443,7 +5448,12 @@ fn h3_bsp_shade(i: VOut) -> vec4<f32> {
         if (mdbg > 32.5 && mdbg < 33.5) { return vec4<f32>(n * 0.5 + 0.5, 1.0); }
         if (mdbg > 33.5 && mdbg < 34.5) { return vec4<f32>(alpha, al.a, ms.fresnel, 1.0); }
     }
-    return vec4<f32>(apply_fog(scene_grade(max(out, vec3<f32>(0.0))), i.world_pos, cam.cam_pos.xyz), alpha);
+    return vec4<f32>(h3_out_fog(out, (bits & 64u) != 0u, i.world_pos), alpha);
+}
+// The engine's output fog: an additive or premultiplied surface takes the extinction only.
+fn h3_out_fog(c: vec3<f32>, extinct: bool, wp: vec3<f32>) -> vec3<f32> {
+    let f = apply_fog(scene_grade(max(c, vec3<f32>(0.0))), wp, cam.cam_pos.xyz);
+    return f - select(vec3<f32>(0.0), apply_fog(vec3<f32>(0.0), wp, cam.cam_pos.xyz), extinct);
 }
 
 // ===================== HALO 3 OBJECT MATERIAL LANE (#h3-objlight) =====================
@@ -5540,12 +5550,12 @@ fn h3_object_shade(i: VOut) -> vec4<f32> {
     var emis = vec3<f32>(0.0);
     if (i.si_ctl.x > 0.5) { emis = pow(textureSampleGrad(emis_tex, base_samp, auv, dux, duy).rgb, vec3<f32>(2.2)) * i.si_ctl.yzw * illum_scale_now(); }
 
-    // xctl.y = 1: a transparent part (see h3_bsp_shade)
+    // xctl.y = 1: a transparent part (see h3_bsp_shade), 2: additive or premultiplied
     let al_a = tex.a * detail_a * i.fine_xform.z;
     let clear = i.xctl.y > 0.5;
     let alpha = select(1.0, clamp(al_a + ms.fresnel, 0.0, 1.0), clear);
     let body = select(1.0, al_a, clear && model == 5);
-    var out = diffuse_radiance * albedo * (diffuse_coef * body) + specular + envmap + emis;
+    let out = diffuse_radiance * albedo * (diffuse_coef * body) + specular + envmap + emis;
     // HMS_MDBG probes on this lane (40..47): 40 diffuse_radiance, 41 albedo, 42 specular,
     // 43 envmap, 44 [spec_mask, spec_coef, roughness], 45 dom_i, 46 sh0, 47 [model, env_mode, area_contrib].
     let mdbg = __MDBG__;
@@ -5559,8 +5569,7 @@ fn h3_object_shade(i: VOut) -> vec4<f32> {
         if (mdbg < 46.5) { return vec4<f32>(sh0, 1.0); }
         return vec4<f32>(f32(model), f32(env_mode), area_contrib, 1.0);
     }
-    out = apply_fog(scene_grade(max(out, vec3<f32>(0.0))), i.world_pos, cam.cam_pos.xyz);
-    return vec4<f32>(out, 1.0);
+    return vec4<f32>(h3_out_fog(out, i.xctl.y > 1.5, i.world_pos), alpha);
 }
 
 // Shared shading body — used by the opaque `fs` and the alpha-test `fs_alphatest` (foliage
@@ -6850,7 +6859,11 @@ fn fs_blend_multiplicative(i: VOut) -> @location(0) vec4<f32> {
     // unsc_danger_ramp floor overlay rendered that texture as black/white noise). si_ctl.x is the
     // self-illum mode lane (0 = none).
     let has_si = i.si_ctl.x > 0.5;
-    let emis = select(vec3<f32>(0.0), textureSample(emis_tex, base_samp, i.uv * i.tile).rgb * illum_scale_now(), has_si);
+    var emis = select(vec3<f32>(0.0), textureSample(emis_tex, base_samp, i.uv * i.tile).rgb * illum_scale_now(), has_si);
+    // Halo 3 (si_ctl.x = 2): self_illum_map x self_illum_detail_map x colour, own transforms
+    let si_d = textureSample(bump_detail_tex, base_samp, i.uv * i.bump_detail_xform.xy + i.bump_detail_xform.zw).rgb;
+    let si_m = textureSample(emis_tex, base_samp, i.uv * i.env_ctl.xy + i.env_ctl.zw).rgb;
+    if (i.si_ctl.x > 1.5) { emis = pow(si_m, vec3<f32>(2.2)) * pow(si_d, vec3<f32>(2.2)) * i.si_ctl.yzw * illum_scale_now(); }
     // HMS_MDBG probes (print-only diag): 61 base, 62 detail term, 63 albedo_color lane, 64 [tile, detail_xform.xy].
     let mdbg = __MDBG__;
     if (mdbg > 60.5 && mdbg < 64.5) {
@@ -6870,7 +6883,9 @@ fn fs_blend_multiplicative(i: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_blend_premul(i: VOut) -> @location(0) vec4<f32> {
     let c = blend_shade(i);
-    return vec4<f32>(c.rgb * c.a, c.a);
+    // the Halo 3 shaders scale only the diffuse body: reflections add in full
+    let h3 = i.matmodel.x > 49.5;
+    return vec4<f32>(c.rgb * select(c.a, 1.0, h3), c.a);
 }
 
 // Additive hologram / force-field / energy surface. blend==1 surfaces composite
@@ -6890,6 +6905,14 @@ fn halo_periodic(kind: f32, x: f32) -> f32 {
 
 @fragment
 fn fs_holo(i: VOut) -> @location(0) vec4<f32> {
+    // Halo 3 additive surfaces add their lit colour as well as their glow (the glow is lane 11)
+    if (i.matmodel.x > 49.5) {
+        let object = i.matmodel.x > 99.5;
+        let c = h3_transparent(i, object);
+        let model = i32(round(select(i.matmodel.y, i.matmodel.x - 100.0, object)));
+        if (model == 5 && dot(i.normal, cam.cam_pos.xyz - i.world_pos) < 0.0) { discard; }
+        return vec4<f32>(c.rgb, 1.0);
+    }
     let t = cam.time.x;
     // bump_xform.w flags: >2.5 = STATIC icon (armor-ability icon — no animation at all,
     // crisp alpha-cut, no rim/pulse/vignette); 1.5..2.5 = forcefield energy field. 0 = normal.
@@ -7302,18 +7325,37 @@ fn fs_holo(i: VOut) -> @location(0) vec4<f32> {
     // noise_map_b (detail_xform), detail_tex = composed albedo | alpha_mask_map (mattex_xform).
     // xctl.xy = 1 where that slot is colour (gamma) data, xctl.z = 1 for a single-channel mask.
     // spec_rgb = edge-fade edge tint + power, fres_rgb = centre tint + flag.
+    // Overlay (options 1 additive, 2 additive_detail, 3 multiply, 4 multiply + additive_detail), after the
+    // illum scale and before the edge fade: bump_tex (bump_detail_xform, scroll mattex.zw), detail = mat_tex
+    // (obj_probe0, scroll xbump.yz), multiply = at_tex (obj_probe1); obj_light.xy = tint x intensity + the
+    // option (+8/16/32 where a slot is gamma). Warp: bump_detail_tex (obj_light.zw, scroll mat_spec/mat_rough)
+    // x (xbump.w, xctl.w) moves every other lookup. Options 4/7: env_ctl = base + detail scroll, and a
+    // scrolling detail_map in bump_detail2_tex (si_ctl; fine_xform = flag + albedo_color).
     if (i.bump_xform.w > 10.5 && i.bump_xform.w < 11.5) {
         let opt = i.bump_xform.z;
         // t + 37 s: a plasma's two noise maps are often the SAME bitmap at the same xform and only
         // their scroll sets them apart, so they coincide (|a - b| = 0, full white) at t = 0
         let ts = t + 37.0;
-        let ga = i.uv * i.tile + i.mattex.xy + fract(i.scroll * ts);
+        let wx = vec4<f32>(unpack2x16float(i.obj_light.z), unpack2x16float(i.obj_light.w));
+        let warp = textureSample(bump_detail_tex, base_samp, i.uv * wx.xy + wx.zw + fract(vec2<f32>(i.mat_spec, i.mat_rough) * ts)).xy;
+        let uv = i.uv + warp * vec2<f32>(i.xbump.w, i.xctl.w);
+        let from_albedo = (opt > 3.5 && opt < 4.5) || (opt > 6.5 && opt < 7.5);
+        let ga = uv * i.tile + i.mattex.xy + fract(i.scroll * ts);
         let a_r = textureSample(base_tex, base_samp, ga);
-        let b_r = textureSample(emis_tex, base_samp, i.uv * i.detail_xform.xy + i.detail_xform.zw + fract(i.bump_xform.xy * ts));
-        let c_r = textureSample(detail_tex, base_samp, i.uv * i.mattex_xform.xy + i.mattex_xform.zw);
+        let b_r = textureSample(emis_tex, base_samp, uv * i.detail_xform.xy + i.detail_xform.zw + fract(i.bump_xform.xy * ts));
+        let c_r = textureSample(detail_tex, base_samp, uv * i.mattex_xform.xy + i.mattex_xform.zw + select(vec2<f32>(0.0), fract(i.env_ctl.xy * ts), from_albedo));
+        let ld = textureSample(bump_detail2_tex, base_samp, uv * i.si_ctl.xy + i.si_ctl.zw + fract(i.env_ctl.zw * ts)).rgb;
+        let ov_a = unpack2x16float(i.obj_light.x);
+        let ov_b = unpack2x16float(i.obj_light.y);
+        let ov_bits = u32(ov_b.y + 0.5);
+        let ov_opt = ov_bits & 7u;
+        let ov1 = textureSample(bump_tex, base_samp, uv * i.bump_detail_xform.xy + i.bump_detail_xform.zw + fract(i.mattex.zw * ts)).rgb;
+        let ov2 = textureSample(mat_tex, base_samp, uv * i.obj_probe0.xy + i.obj_probe0.zw + fract(i.xbump.yz * ts)).rgb;
+        let ov3 = textureSample(at_tex, base_samp, uv * i.obj_probe1.xy + i.obj_probe1.zw).rgb;
         let a = select(a_r.rgb, pow(a_r.rgb, vec3<f32>(2.2)), i.xctl.x > 0.5);
         let b = select(b_r.rgb, pow(b_r.rgb, vec3<f32>(2.2)), i.xctl.y > 0.5);
-        let alb = pow(c_r.rgb, vec3<f32>(2.2));
+        var alb = pow(c_r.rgb, vec3<f32>(2.2));
+        if (from_albedo && i.fine_xform.x > 0.5) { alb = saturate(alb * pow(ld, vec3<f32>(2.2)) * 4.59479 * i.fine_xform.yzw); }
         var g = a * i.mat_spec2.rgb * i.mat_spec2.w;                       // 1 simple
         if (opt > 1.5 && opt < 2.5) {
             g = (a.r * i.mat_spec2.rgb + a.g * i.env_ctl.rgb + a.b * i.si_ctl.rgb) * i.fine_xform.x;
@@ -7356,12 +7398,22 @@ fn fs_holo(i: VOut) -> @location(0) vec4<f32> {
         } else if (opt > 7.5) {
             g = g * a_r.a;
         }
+        g = g * illum_scale_now();
+        if (ov_opt != 0u) {
+            let tint = vec3<f32>(ov_a, ov_b.x);
+            var o = select(ov1, pow(ov1, vec3<f32>(2.2)), (ov_bits & 8u) != 0u) * tint;
+            if (ov_opt == 2u || ov_opt == 4u) { o *= select(ov2, pow(ov2, vec3<f32>(2.2)), (ov_bits & 16u) != 0u) * 4.59479; }
+            if (ov_opt == 3u) { g *= o; } else {
+                if (ov_opt == 4u) { g *= select(ov3, pow(ov3, vec3<f32>(2.2)), (ov_bits & 32u) != 0u); }
+                g += o;
+            }
+        }
         if (i.fres_rgb.w > 0.5) {
             g = g * mix(i.spec_rgb.rgb, i.fres_rgb.rgb, pow(abs(dot(n, v)), max(i.spec_rgb.w, 0.0)));
         }
         let insc11 = apply_fog(vec3<f32>(0.0), i.world_pos, cam.cam_pos.xyz);
         let ext11 = apply_fog(vec3<f32>(1.0), i.world_pos, cam.cam_pos.xyz) - insc11;
-        return vec4<f32>(max(g, vec3<f32>(0.0)) * illum_scale_now() * ext11, 1.0);
+        return vec4<f32>(max(g, vec3<f32>(0.0)) * ext11, 1.0);
     }
     let rad = select(clamp(1.0 - length(i.uv - vec2<f32>(0.5, 0.5)) * 2.0, 0.0, 1.0), 1.0, is_ff || is_static);
     let puls = select(pulse, 0.85 + 0.15 * sin(t * 2.0 + i.world_pos.x * 0.5 + i.world_pos.y * 0.5), is_ff);
@@ -8379,6 +8431,8 @@ struct Camera { view_proj: mat4x4<f32>, cam_pos: vec4<f32>, time: vec4<f32>, inv
 @group(0) @binding(0) var<uniform> cam: Camera;
 // Opaque scene-depth copy: the bed depth behind the water, for depth murkiness.
 @group(0) @binding(5) var scene_depth: texture_depth_2d;
+// The opaque scene's colour, for refraction (only filled while Halo 3 water is loaded).
+@group(0) @binding(16) var scene_color: texture_2d<f32>;
 @group(1) @binding(0) var water_tex: texture_2d<f32>;
 @group(1) @binding(1) var water_samp: sampler;
 // Per-material water params (rmt2 RealConstants via ZH_BSP_GetMaterialShaderConstants):
@@ -8388,7 +8442,7 @@ struct Camera { view_proj: mat4x4<f32>, cam_pos: vec4<f32>, time: vec4<f32>, inv
 //   anim = (time_warp period, time_warp_aux period, const time_warp, const time_warp_aux)   [#water-anim-exact]
 //   scroll = (disp_xform scroll.xy, slope_xform scroll.xy) uv/s;  detail = (detail_slope_scale_x/y/z, exact-mode flag)
 //   cat = (watercolor option 0 pure/1 texture, reflection 0 none/1 static/2 dynamic, refraction 0 none/1 dynamic, wave source 0 slope array/2 bump snorm/3 bump unorm)  [#water-2]
-struct WaterParams { p0: vec4<f32>, p1: vec4<f32>, deep: vec4<f32>, wave: vec4<f32>, edge: vec4<f32>, diff: vec4<f32>, env: vec4<f32>, foam: vec4<f32>, xform2: vec4<f32>, body: vec4<f32>, anim: vec4<f32>, scroll: vec4<f32>, detail: vec4<f32>, wcxf: vec4<f32>, cat: vec4<f32>, h3: array<vec4<f32>, 7> };
+struct WaterParams { p0: vec4<f32>, p1: vec4<f32>, deep: vec4<f32>, wave: vec4<f32>, edge: vec4<f32>, diff: vec4<f32>, env: vec4<f32>, foam: vec4<f32>, xform2: vec4<f32>, body: vec4<f32>, anim: vec4<f32>, scroll: vec4<f32>, detail: vec4<f32>, wcxf: vec4<f32>, cat: vec4<f32>, h3: array<vec4<f32>, 8> };
 @group(1) @binding(2) var<uniform> wp: WaterParams;
 // wave_slope_array slice-0: RG = (∂h/∂x, ∂h/∂y) slope. White 1×1 fallback → noise.
 @group(1) @binding(3) var slope_tex: texture_2d<f32>;
@@ -8644,7 +8698,10 @@ fn wave_slope_exact(uv: vec2<f32>, t: f32, n: f32, dux: vec2<f32>, duy: vec2<f32
 //   fresnel  = F + (1 - F) (1 - N.V)^2.5
 //   colour   = mix(mix(water, scene, see-thru), reflect, fresnel) + water_diffuse * N.z * light, faded into
 //              the scene by the bank alpha, then the foam product of the two foam layers.
-// Not here: the refracted scene lookup (blending shows the bed undistorted), vertex waves, dynamic lights, ripples.
+//   refract  = the scene at screen uv + slope * view.yx * shift * sat(3 * bed distance) * sat(2 / distance), by the
+//              undamped slope with layer A at least minimal_wave_disturbance; dropped where that point is nearer
+//              than the water. Its depth is the bed the see-through measures.
+// Not here: vertex waves, dynamic lights, ripples.
 // Layers: rg = slope, b = displacement height, one wave frame per atlas row block.
 fn h3_wave(uv: vec2<f32>, cursor: f32, n: f32, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
     let c = fract(cursor) * n;
@@ -8658,6 +8715,10 @@ fn h3_wave(uv: vec2<f32>, cursor: f32, n: f32, dx: vec2<f32>, dy: vec2<f32>) -> 
     let a = textureSampleGrad(slope_tex, water_samp, vec2<f32>(u.x, (s0 + v) / n), gx, gy).rgb;
     let b = textureSampleGrad(slope_tex, water_samp, vec2<f32>(u.x, (s1 + v) / n), gx, gy).rgb;
     return mix(a, b, fract(c));
+}
+fn h3_bed(p: vec2<f32>, ndc: f32) -> vec3<f32> {
+    let b = cam.inv_view_proj * vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, ndc, 1.0);
+    return b.xyz / b.w;
 }
 fn h3_water(i: VOut) -> vec4<f32> {
     let t = cam.time.x;
@@ -8680,6 +8741,7 @@ fn h3_water(i: VOut) -> vec4<f32> {
     if (wp.h3[6].x > 1.5) { gs = saturate(depth / max(wp.h3[6].y, 1e-3)); } else if (wp.h3[6].x > 0.5) { gs = shape.r; }
     var slope = vec2<f32>(0.0);
     var crest = 0.0;
+    var wobble = vec2<f32>(0.0);
     let range = wp.h3[1].xy;
     if (wp.deep.w > 0.5) {
         let n = wp.deep.w;
@@ -8690,7 +8752,10 @@ fn h3_water(i: VOut) -> vec4<f32> {
         let b = h3_wave(i.uv * wp.wave.zw + wp.xform2.zw + wp.scroll.zw * t, twa, n, dux * wp.wave.zw, duy * wp.wave.zw);
         let td = wp.wave.xy * wp.detail.xy;
         let d = h3_wave(i.uv * td + off_a, tw * wp.detail.z, n, dux * td, duy * td);
-        slope = ((a.xy - 0.5) * sqrt(max(gs * wp.h3[1].z, 0.0)) + (b.xy - 0.5) * sqrt(max(gs * wp.h3[1].w, 0.0)) + (d.xy - 0.5) * wp.foam.w) * range / far;
+        let ha = sqrt(max(gs * wp.h3[1].z, 0.0));
+        let rest = (b.xy - 0.5) * sqrt(max(gs * wp.h3[1].w, 0.0)) + (d.xy - 0.5) * wp.foam.w;
+        slope = ((a.xy - 0.5) * ha + rest) * range / far;
+        wobble = ((a.xy - 0.5) * max(ha, wp.h3[7].y) + rest) * range;
         crest = ((a.z - 0.5) * wp.h3[1].z + (b.z - 0.5) * wp.h3[1].w) * wp.h3[5].y;
     }
     let base_n = normalize(i.normal);
@@ -8708,16 +8773,24 @@ fn h3_water(i: VOut) -> vec4<f32> {
 
     let lit = select(pow(tint.rgb, vec3<f32>(2.2)) * wp.p0.x, wp.deep.rgb, wp.cat.x < 0.5) * light_in;
     var see = 0.0;
+    let dim = vec2<f32>(textureDimensions(scene_depth));
+    var p = i.clip.xy / dim;
     if (wp.cat.z > 0.5) {
-        let bed_ndc = textureLoad(scene_depth, vec2<i32>(i.clip.xy), 0);
+        let under = h3_bed(p, textureLoad(scene_depth, vec2<i32>(i.clip.xy), 0));
+        let q = clamp(p + wobble * view.yx * (wp.h3[7].x * saturate(3.0 * length(under - i.world_pos)) * saturate(2.0 / dist)), vec2<f32>(0.001), vec2<f32>(0.999));
+        if (textureLoad(scene_depth, vec2<i32>(q * dim), 0) > i.clip.z) { p = q; }
+        let bed_ndc = textureLoad(scene_depth, vec2<i32>(p * dim), 0);
         if (bed_ndc < 0.99999) {
-            let p = i.clip.xy / vec2<f32>(textureDimensions(scene_depth));
-            let b4 = cam.inv_view_proj * vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, bed_ndc, 1.0);
-            let bed = b4.xyz / b4.w;
+            let bed = h3_bed(p, bed_ndc);
             let through = mix(length(bed - i.world_pos), abs(bed.z - i.world_pos.z), wp.h3[0].w);
             see = exp(-wp.p0.y * through) * saturate(1.0 - dist / max(wp.edge.x, 1e-3));
         }
     }
+    // bilinear by hand: the copy is bound without a sampler
+    let sp = p * dim - 0.5;
+    let s0 = vec2<i32>(floor(sp)); let sf = fract(sp); let hi = vec2<i32>(dim) - 1;
+    let behind = mix(mix(textureLoad(scene_color, clamp(s0, vec2<i32>(0), hi), 0).rgb, textureLoad(scene_color, clamp(s0 + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).rgb, sf.x),
+        mix(textureLoad(scene_color, clamp(s0 + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).rgb, textureLoad(scene_color, clamp(s0 + vec2<i32>(1, 1), vec2<i32>(0), hi), 0).rgb, sf.x), sf.y);
     var refl = vec3<f32>(0.0);
     if (wp.cat.y > 0.5 && wp.env.x > 0.5) {
         var r = reflect(-view, nrm);
@@ -8751,7 +8824,7 @@ fn h3_water(i: VOut) -> vec4<f32> {
     let cover = clamp(1.0 - dst, 0.0, 1.0);
     let insc = apply_fog(vec3<f32>(0.0), i.world_pos, cam.cam_pos.xyz);
     let ext = apply_fog(vec3<f32>(1.0), i.world_pos, cam.cam_pos.xyz) - insc;
-    return vec4<f32>(src * ext + insc * cover, cover);
+    return vec4<f32>(src * ext + insc * cover + behind * (1.0 - cover), 1.0);
 }
 
 @fragment

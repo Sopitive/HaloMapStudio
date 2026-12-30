@@ -229,12 +229,13 @@ pub fn scenario_layout(c: &H3Cache) -> ScenarioLayout {
                 _ => String::new(),
             };
             let m = e + mp_base(class);
+            let (pos, rot) = super::objects::placement_pose(c, sm, e, palette_tag.unwrap_or(usize::MAX));
             let mut scale = d.f32_at(e + 0x20);
             if !(scale > 0.0) || !scale.is_finite() { scale = 1.0; }
             out.slots.push(ScenarioSlot {
                 slot: out.slots.len(), class, index: i, palette_index: pi, palette_tag, name,
-                pos: [d.f32_at(e + 8), d.f32_at(e + 12), d.f32_at(e + 16)],
-                rot: [d.f32_at(e + 0x14), d.f32_at(e + 0x18), d.f32_at(e + 0x1C)],
+                pos,
+                rot,
                 scale, placement_flags: d.u32_at(e + 4),
                 managed: palette_tag.map_or(false, |t| editor_owns(c, class, t)),
                 mp: PlacementMp { symmetric: d.u32_at(m), engine_flags: d.u16_at(m + 4), team: d.u16_at(m + 6), spawn_order: d.u8_at(m + 8), spawn_time: d.i16_at(m + 0xC) },
@@ -256,8 +257,9 @@ pub fn scenario_layout(c: &H3Cache) -> ScenarioLayout {
             if pi < 0 || pi as usize >= npal { continue; }
             let Some((_, tag)) = c.tag_ref(palo + pi as usize * PALETTE_ELEM) else { continue };
             if !is_fixed(c, class, tag, d.u32_at(e + 4)) { continue; }
+            let (pos, rot) = super::objects::placement_pose(c, sm, e, tag);
             out.fixed.push(FixedSlot { datum: FIXED_DATUM_BASE | (object_type as u32) << 16 | index as u32, object_type, class, index, slot: None, count, tag,
-                pos: [d.f32_at(e + 8), d.f32_at(e + 12), d.f32_at(e + 16)], rot: [d.f32_at(e + 0x14), d.f32_at(e + 0x18), d.f32_at(e + 0x1C)], scale: placement_scale(d.f32_at(e + 0x20)) });
+                pos, rot, scale: placement_scale(d.f32_at(e + 0x20)) });
         }
     }
     out

@@ -135,6 +135,19 @@ impl H3Material {
     pub fn is_glow(&self) -> bool {
         match self.blend() { H3Blend::Additive => self.self_illum_opt() != 0, H3Blend::AlphaBlend | H3Blend::PremulAlpha => self.self_illum_opt() == 3, _ => false }
     }
+    /// The halogram `overlay` option: 0 none, 1 additive, 2 additive_detail, 3 multiply, 4 multiply + additive_detail.
+    pub fn overlay_opt(&self) -> u8 { if &self.class == b"rmhg" && self.blend() == H3Blend::Additive { self.opt(5) } else { 0 } }
+    /// Does an additive surface add lit colour besides its glow? A halogram has no light at all, nor has
+    /// material model `none`; self_illum `from_diffuse` moves the whole albedo into the glow.
+    pub fn adds_light(&self) -> bool {
+        if &self.class == b"rmhg" { return false }
+        let sh = self.shading();
+        if sh.model == MM_NONE { return false }
+        let black = self.self_illum_opt() == 4 || self.albedo_opt() == 2 && self.base.is_none() && self.float("albedo_color").map_or(true, |c| c[0].max(c[1]).max(c[2]) < 1e-3);
+        !black || sh.model != MM_DIFFUSE_ONLY && sh.specular_coefficient > 0.0
+    }
+    /// `GpuMesh::set_blend_mode` of a multiplying surface.
+    pub fn multiply_mode(&self) -> Option<u8> { match self.blend() { H3Blend::Multiply => Some(2), H3Blend::DoubleMultiply => Some(3), _ => None } }
     /// The brightest the glow gets from its static constants (0 = authored dark, e.g. a hologram
     /// a script switches on).
     pub fn glow_gain(&self) -> f32 {
@@ -885,5 +898,26 @@ mod curve_tests {
         let [g, l, wrong] = v.each_mut().map(med);
         eprintln!("detail x DM median: gamma {g:.2}, linear {l:.2}, linear misread {wrong:.2}");
         assert!((0.5..2.0).contains(&g) && (0.5..2.0).contains(&l) && wrong < 0.5, "gamma {g}, linear {l}, misread {wrong}");
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+    /// The shipped shaders' split: a halogram is never lit, additive glass is, and a multiplying pane
+    /// takes the multiply blend rather than the straight-alpha one. Needs the maps installed.
+    #[test]
+    fn overlay_surfaces_take_their_own_path() {
+        let open = |n: &str| super::super::cache::installed_caches().into_iter().find(|p| p.file_stem().map_or(false, |s| s == n)).and_then(|p| super::super::cache::H3Cache::open(&p).ok());
+        let named = |c: &super::super::cache::H3Cache, class: &[u8; 4], n: &str| c.find_tags(class).into_iter().map(|t| load_material(c, t)).find(|m| m.name.ends_with(n));
+        if let Some(c) = open("fortress") {
+            assert_eq!(named(&c, b"rmsh", "\\floor_glass").expect("floor_glass").multiply_mode(), Some(3));
+        }
+        if let Some(c) = open("descent") {
+            assert!(named(&c, b"rmsh", "\\d_bridge_glass_yellow").expect("glass").adds_light());
+            let holo = named(&c, b"rmhg", "\\d_holo_base_y").expect("hologram");
+            assert!(!holo.adds_light() && holo.is_glow());
+            assert_eq!(holo.overlay_opt(), 2);
+        }
     }
 }

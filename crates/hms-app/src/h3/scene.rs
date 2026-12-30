@@ -243,51 +243,64 @@ pub(super) fn has_visible_part(tc: &mut TexCtx, geom: &H3ModelGeom) -> bool {
 }
 
 /// One part of a dynamic object, on the lane its material draws in: an additive self-illum part
-/// through the glow lane, everything else through the engine object lane. None = the material is
-/// cut away. The ONE object draw law: the static build and the editor scene both call it (the
+/// through the glow lane (plus its lit colour, which adds), everything else through the engine object
+/// lane. Empty = the material is cut away. The ONE object draw law: the static build and the editor scene both call it (the
 /// editor used to carry a flat copy that never bound the self-illum maps, so its holograms drew
 /// their grey placeholder and its lift beams an opaque card). #h3-glow
 #[allow(clippy::too_many_arguments)]
 fn upload_object_draw(mr: &MeshRenderer, tc: &mut TexCtx, render_tag: Option<usize>, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4],
-    probes: &[super::objlight::H3ObjProbe], fallback: [f32; 4]) -> Option<(Lane, GpuMesh, bool)> {
+    probes: &[super::objlight::H3ObjProbe], fallback: [f32; 4]) -> Vec<(Lane, GpuMesh, bool)> {
     let (device, queue) = (tc.device.clone(), tc.queue.clone());
     let mut tex = None;
+    let mut draws = Vec::new();
     if let (false, Some(rt)) = (tc.notex, render_tag) {
-        if tc.material(rt).is_glow() { return Some((Lane::Additive, upload_glow_part(mr, tc, rt, verts, idx, mats), true)); }
-        if tc.alpha_cut(rt) { return None }
+        let m = tc.material(rt).clone();
+        if m.is_glow() || m.overlay_opt() != 0 { draws.push((Lane::Additive, upload_glow_part(mr, tc, rt, verts, idx, mats), true)); }
+        if tc.alpha_cut(rt) || (m.blend() == H3Blend::Additive && !m.adds_light()) || (m.is_glow() && m.blend() != H3Blend::Additive) { return draws }
+        if let Some(mode) = m.multiply_mode() { draws.extend(upload_multiply_part(mr, tc, rt, verts, idx, mats, mode).map(|g| (Lane::Blend, g, true))); return draws }
         // the object lane applies detail_map / albedo_color itself, so it takes the bare base map
         tex = tc.material(rt).base.and_then(|b| tc.color_texture(b));
         if tex.is_none() {
-            match tc.constant_color(rt) { ConstColor::Cut => return None, // the opaque object lane multiplies by albedo_color itself; the others do not
+            match tc.constant_color(rt) { ConstColor::Cut => return draws, // the opaque object lane multiplies by albedo_color itself; the others do not
                 ConstColor::Color(v) => tex = Some(if tc.material(rt).blend() == H3Blend::Opaque { tc.white.clone() } else { v }), ConstColor::NotConstant => {} }
         }
     }
     let textured = tex.is_some();
     let lane = tc.lane_for(render_tag, textured);
     let tex = tex.or_else(|| (!tc.notex).then(|| tc.grey.clone()));
-    Some((lane, upload_object_part(mr, &device, &queue, tc, render_tag, verts, idx, mats, tex.as_ref(), probes, fallback), textured))
+    let mut gm = upload_object_part(mr, &device, &queue, tc, render_tag, verts, idx, mats, tex.as_ref(), probes, fallback);
+    if lane == Lane::Blend && render_tag.map_or(false, |rt| tc.material(rt).blend() == H3Blend::PremulAlpha) { gm.set_blend_mode(1); }
+    draws.push((lane, gm, textured));
+    draws
 }
 
 /// An additive self-illum part on fs_holo lane 11 (mesh.rs), with the option's own maps, texcoord
-/// transforms and constants. A plasma's two noise maps scroll at their authored rates (it is their
-/// difference that draws the arcs); the other options' animated parameters are not played.
+/// transforms, constants and scroll rates, and the halogram family's warp, overlay and edge fade.
 fn upload_glow_part(mr: &MeshRenderer, tc: &mut TexCtx, rt: usize, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4]) -> GpuMesh {
     let m = tc.material(rt).clone();
     let opt = m.self_illum_opt();
     let f4 = |n: &str, d: [f32; 4]| m.float(n).unwrap_or(d);
     let f1 = |n: &str, d: f32| m.float(n).map_or(d, |v| v[0]);
     let premul = |n: &str, w: f32| { let c = f4(n, [0.0; 4]); [c[0] * c[3], c[1] * c[3], c[2] * c[3], w] };
-    let intensity = f1("self_illum_intensity", 1.0);
+    // no self-illum option: only the overlay draws
+    let intensity = if opt == 0 { 0.0 } else { f1("self_illum_intensity", 1.0) };
     let (an, bn) = if opt == 3 { ("noise_map_a", "noise_map_b") } else { ("self_illum_map", "self_illum_detail_map") };
     let mut slot = |n: &str| m.param(n).and_then(|b| tc.texture(b));
     let (a, b) = (slot(an), slot(bn));
+    let (o1, o2, o3, warp) = (slot("overlay_map"), slot("overlay_detail_map"), slot("overlay_multiply_map"), slot("warp_map"));
+    // the composed albedo cannot scroll its detail layer, so a scrolling one is bound on its own
+    let from_albedo = matches!(opt, 4 | 7);
+    let ds = m.scroll_of("detail_map");
+    let live = from_albedo && m.albedo_opt() == 0 && ds != [0.0; 2];
+    let detail = if live { m.param("detail_map").and_then(|b| tc.color_texture(b)) } else { None };
     let (c, cx) = match opt {
-        3 => (slot("alpha_mask_map"), m.xform("alpha_mask_map")),
-        4 | 7 => (tc.albedo(rt), m.xform("base_map")),
+        3 => (slot3(tc, &m, "alpha_mask_map"), m.xform("alpha_mask_map")),
+        4 | 7 if detail.is_some() => (m.base.and_then(|b| tc.color_texture(b)), m.xform("base_map")),
+        4 | 7 => (match tc.constant_color(rt) { ConstColor::Color(v) => Some(v), _ => tc.albedo(rt) }, m.xform("base_map")),
         _ => (None, [1.0, 1.0, 0.0, 0.0]),
     };
     let c4 = f4("self_illum_color", [1.0; 4]);
-    let (c1, c2, c3, fine) = match opt {
+    let (c1, mut c2, mut c3, mut fine) = match opt {
         2 => (premul("channel_a", 0.0), premul("channel_b", 0.0), premul("channel_c", 0.0), [intensity, 0.0, 0.0, 0.0]),
         3 => (premul("color_medium", f1("thinness_medium", 1.0)), premul("color_sharp", f1("thinness_sharp", 1.0)), premul("color_wide", f1("thinness_wide", 1.0)), [intensity, 0.0, 0.0, 0.0]),
         6 => ([c4[0], c4[1], c4[2], intensity], [0.0; 4], [0.0; 4], [f1("layer_depth", 0.0), f1("layer_contrast", 1.0), f1("texcoord_aspect_ratio", 1.0), f1("depth_darken", 1.0)]),
@@ -295,25 +308,69 @@ fn upload_glow_part(mr: &MeshRenderer, tc: &mut TexCtx, rt: usize, verts: &[Mesh
         8 => ([c4[0], c4[1], c4[2], intensity * c4[3]], [0.0; 4], [0.0; 4], [0.0; 4]),
         _ => ([c4[0], c4[1], c4[2], intensity], [0.0; 4], [0.0; 4], [0.0; 4]),
     };
+    if from_albedo {
+        let bs = m.scroll_of("base_map");
+        c2 = [bs[0], bs[1], ds[0], ds[1]];
+        if detail.is_some() {
+            let t = f4("albedo_color", [1.0; 4]);
+            c3 = m.xform("detail_map");
+            fine = [1.0, t[0], t[1], t[2]];
+        }
+    }
     let (ax, bx) = (m.xform(an), m.xform(bn));
     // decode a slot when its bitmap is stored on a gamma curve (0 / 3 = linear data)
     let gamma = |n: &str| m.param(n).and_then(|b| super::bitmaps::bitmap_info(&tc.c, b)).map_or(1.0, |i| if matches!(i.curve, 0 | 3) { 0.0 } else { 1.0 });
     let (ag, bg) = (gamma(an), gamma(bn));
     // a single-channel (BC4) mask carries its value in .r
     let mask_r = m.param("alpha_mask_map").and_then(|b| super::bitmaps::bitmap_info(&tc.c, b)).map_or(0.0, |i| if h3_dxgi(i.format) == Some(80) { 1.0 } else { 0.0 });
-    let r = if opt == 3 { super::materials::layer_scroll_rates(&m.anim) } else { [[0.0; 2]; 4] };
+    let (r0, r1) = (m.scroll_of(an), m.scroll_of(bn));
+    // the overlay, dropped when the map it reads did not load
+    let ov = match m.overlay_opt() { 0 => 0, _ if o1.is_none() => 0, v => v };
+    let (ot, oi) = (f4("overlay_tint", [1.0; 4]), f1("overlay_intensity", 1.0));
+    let ov_bits = if ov == 0 { 0.0 } else { ov as f32 + 8.0 * gamma("overlay_map") + 16.0 * gamma("overlay_detail_map") + 32.0 * gamma("overlay_multiply_map") };
+    let (os, od) = (m.scroll_of("overlay_map"), m.scroll_of("overlay_detail_map"));
+    let warps = warp.is_some() && m.param("warp_map").is_some();
+    let (wa, ws, wx) = (if warps { [f1("warp_amount_x", 0.0), f1("warp_amount_y", 0.0)] } else { [0.0; 2] }, m.scroll_of("warp_map"), m.xform("warp_map"));
+    let h = |a: f32, b: f32| half::f16::from_f32(a).to_bits() as u32 | (half::f16::from_f32(b).to_bits() as u32) << 16;
     let grey = tc.grey.clone();
     let white: Vec<[f32; 4]> = vec![[1.0; 4]; mats.len()];
     let (device, queue) = (tc.device.clone(), tc.queue.clone());
     let mut gm = mr.upload_mesh(&device, &queue, verts, idx, mats, Some(&white), a.as_ref().or(Some(&grey)), b.as_ref().or(Some(&grey)), c.as_ref().or(Some(&grey)),
-        None, None, r[0], [ax[0], ax[1]], bx, 0.0, 0.0, [0.0, -1.0], c1, [r[1][0], r[1][1], opt as f32, 11.0], fine, [0.0; 4], c2, None,
-        true, 0.0, c3, None, None, [ax[2], ax[3], 0.0, 0.0], cx, None, None, [f1("layers_of_4", 1.0), 0.0, 0.0, 0.0], [ag, bg, mask_r, 0.0], None);
+        o1.as_ref(), warp.as_ref(), r0, [ax[0], ax[1]], bx, 0.0, 0.0, ws, c1, [r1[0], r1[1], opt as f32, 11.0], fine, m.xform("overlay_map"), c2, None,
+        true, 0.0, c3, o3.as_ref(), o2.as_ref(), [ax[2], ax[3], os[0], os[1]], cx, detail.as_ref(), None, [f1("layers_of_4", 1.0), od[0], od[1], wa[0]], [ag, bg, mask_r, wa[1]], None);
     // edge_fade `simple` (halogram option 6): x lerp(edge_tint, center_tint, |N.V|^power)
-    if let (Some(e), Some(ce)) = (m.float("edge_fade_edge_tint"), m.float("edge_fade_center_tint")) {
-        gm.set_spec_tints(&queue, [e[0], e[1], e[2], f1("edge_fade_power", 1.0)], [ce[0], ce[1], ce[2], 1.0]);
-    }
+    let fade = match (m.float("edge_fade_edge_tint"), m.float("edge_fade_center_tint")) {
+        (Some(e), Some(ce)) => ([e[0], e[1], e[2], f1("edge_fade_power", 1.0)], [ce[0], ce[1], ce[2], 1.0]),
+        _ => ([0.0; 4], [0.0; 4]),
+    };
+    gm.set_h3_bsp_lanes(&queue, fade.0, fade.1, m.xform("overlay_detail_map"), m.xform("overlay_multiply_map"),
+        [h(ot[0] * oi, ot[1] * oi), h(ot[2] * oi, ov_bits), h(wx[0], wx[1]), h(wx[2], wx[3])], 0.0);
     gm
 }
+
+/// A multiply / double-multiply surface: the engine outputs albedo + self-illum and nothing else - no
+/// light, reflection or fog - and the blend state multiplies what is behind (`mode` 2 = x1, 3 = x2).
+fn upload_multiply_part(mr: &MeshRenderer, tc: &mut TexCtx, rt: usize, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], mode: u8) -> Option<GpuMesh> {
+    let m = tc.material(rt).clone();
+    let tex = match tc.constant_color(rt) { ConstColor::Cut => return None, ConstColor::Color(v) => v, ConstColor::NotConstant => tc.albedo(rt)? };
+    let bx = m.xform("base_map");
+    let int = m.float("self_illum_intensity").map_or(1.0, |v| v[0]);
+    let col = m.float("self_illum_color").unwrap_or([1.0; 4]);
+    let si = if matches!(m.self_illum_opt(), 1 | 5) { m.param("self_illum_map").and_then(|b| tc.color_texture(b)) } else { None };
+    let det = m.param("self_illum_detail_map").filter(|_| m.self_illum_opt() == 5).and_then(|b| tc.color_texture(b));
+    let k = if det.is_some() { 4.59479 } else { 1.0 };
+    let det = det.unwrap_or_else(|| tc.white.clone());
+    let ctl = if si.is_some() { [2.0, col[0] * int * k, col[1] * int * k, col[2] * int * k] } else { [0.0; 4] };
+    let tile = [if bx[0].abs() > 1e-6 { bx[0] } else { 1.0 }, if bx[1].abs() > 1e-6 { bx[1] } else { 1.0 }];
+    let (device, queue) = (tc.device.clone(), tc.queue.clone());
+    let mut gm = mr.upload_mesh(&device, &queue, verts, idx, mats, None, Some(&tex), si.as_ref(), None, None, Some(&det), m.scroll_of("base_map"), tile, [0.0; 4],
+        0.0, 0.0, [0.0, -1.0], [1.0, 1.0, 1.0, 2.0], [0.0; 4], [0.0; 4], m.xform("self_illum_detail_map"), m.xform("self_illum_map"), None, false, 0.0, ctl,
+        None, None, [0.0; 4], [0.0; 4], None, None, [0.0; 4], [0.0; 4], None);
+    gm.set_blend_mode(mode);
+    Some(gm)
+}
+
+fn slot3(tc: &mut TexCtx, m: &super::materials::H3Material, n: &str) -> Option<wgpu::TextureView> { m.param(n).and_then(|b| tc.texture(b)) }
 
 /// Draw a decoded model at `mats` (one draw per part, every instance), lit by the structure probe
 /// under each placement, into `out(lane, mesh)`.
@@ -327,9 +384,10 @@ pub(super) fn upload_model_parts(tc: &mut TexCtx, mr: &MeshRenderer, geom: &H3Mo
             let e = (s + part.index_count as usize).min(m.indices.len());
             if e < s + 3 { continue; }
             let render_tag = usize::try_from(part.material).ok().and_then(|k| geom.materials.get(k).copied().flatten());
-            let Some((lane, gm, _)) = upload_object_draw(mr, tc, render_tag, &verts, &m.indices[s..e], mats, &probes, color) else { continue };
-            out(lane, gm);
-            drawn += 1;
+            for (lane, gm, _) in upload_object_draw(mr, tc, render_tag, &verts, &m.indices[s..e], mats, &probes, color) {
+                out(lane, gm);
+                drawn += 1;
+            }
         }
     }
     drawn
@@ -369,6 +427,8 @@ pub struct H3Stats {
     pub sky_parts: usize,
     /// BSP parts drawn through the terrain pass (rmtr layers).
     pub terrain_parts: usize,
+    /// Additive self-illuminated BSP parts (glow lane).
+    pub glow_parts: usize,
     /// BSP parts drawn by the per-pixel structure shader (`upload_bsp_part`).
     pub pixel_parts: usize,
     pub lanes: Vec<(Lane, usize)>,
@@ -750,7 +810,10 @@ fn upload_object_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Qu
     let mat_spec2 = [sh.specular_coefficient, sh.analytical_specular, sh.area_specular, sh.env_specular];
     let env_ctl = [sh.env_tint[0], sh.env_tint[1], sh.env_tint[2], sh.env_roughness_scale];
     let mt = m.spec_mask_tile();
-    let clear = m.alpha_blended() && &m.class == b"rmsh";
+    let additive = m.blend() == H3Blend::Additive;
+    let clear = if additive || m.blend() == H3Blend::PremulAlpha { 2.0 } else if m.alpha_blended() && &m.class == b"rmsh" { 1.0 } else { 0.0 };
+    // the glow of an additive surface is a draw of its own (upload_glow_part)
+    let si_ctl = if additive { [0.0; 4] } else { si_ctl };
     let (cube, decode) = tc.environment(&m, sh.env_mode, mats.first().map_or(Vec3::ZERO, |m| m.w_axis.truncate()), None);
     let xbump = [sh.albedo_color[0], sh.albedo_color[1], sh.albedo_color[2], mt[0]];
     let matmodel = 100.0 + sh.model as f32;
@@ -766,7 +829,7 @@ fn upload_object_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Qu
     let mut gm = mr.upload_mesh(device, queue, verts, idx, mats, Some(&colors), tex, si_tex.as_ref(),
         detail.as_ref(), bump.as_ref(), None, [0.0, 0.0], tile, detail_xf, 0.0, 0.0, [0.0, -1.0], mat_spec2,
         sh.lobes, fine, m.xform("bump_map"), env_ctl, None, true, matmodel, si_ctl, None,
-        spec_tex.as_ref(), [0.0; 4], [1.0, 1.0, 0.0, 0.0], None, None, xbump, [if bump.is_some() { 1.0 } else { 0.0 }, if clear { 1.0 } else { 0.0 }, decode, mt[1]], cube.as_ref());
+        spec_tex.as_ref(), [0.0; 4], [1.0, 1.0, 0.0, 0.0], None, None, xbump, [if bump.is_some() { 1.0 } else { 0.0 }, clear, decode, mt[1]], cube.as_ref());
     gm.set_spec_tints(queue, [sh.specular_tint[0], sh.specular_tint[1], sh.specular_tint[2], sh.roughness],
         [sh.fresnel_color[0], sh.fresnel_color[1], sh.fresnel_color[2], sh.albedo_blend]);
     gm.set_instance_probes(queue, &pr);
@@ -811,7 +874,9 @@ fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue
     let (d3, d3x) = layer(tc, 4, match opt { 6 => &["detail_map_overlay"], 8 => &["color_mask_map"], _ => &["detail_map3"] });
     let (bump, bumpx) = layer(tc, 8, &["bump_map"]);
     let (bdet, bdetx) = layer(tc, 16, &["bump_detail_map"]);
-    if m.alpha_blended() { bits |= 32; }
+    let additive = m.blend() == H3Blend::Additive;
+    if m.alpha_blended() || additive { bits |= 32; }
+    if additive || m.blend() == H3Blend::PremulAlpha { bits |= 64; }
     let (cube, decode) = tc.environment(&m, sh.env_mode, place.0, place.1);
     let mt = m.spec_mask_tile();
     let bxf = m.xform("base_map");
@@ -830,13 +895,13 @@ fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue
     let col = |n: &str| { let c = m.float(n).unwrap_or([1.0; 4]); [c[0] * si_int, c[1] * si_int, c[2] * si_int] };
     let mut si = m.self_illum_opt();
     let si_tex = m.param("self_illum_map").and_then(|b| tc.color_texture(b));
-    if matches!(si, 3 | 6) || (si != 4 && si_tex.is_none()) || (si == 2 && opt == 8) { si = 0; }
+    if matches!(si, 3 | 6) || (si != 4 && si_tex.is_none()) || (si == 2 && opt == 8) || (additive && si != 4) { si = 0; }
     let sic = if si == 2 {
         let (b, c) = (col("channel_b"), col("channel_c"));
         c2 = [b[0], b[1], b[2], 1.0];
         c3 = [c[0], c[1], c[2], 1.0];
         col("channel_a")
-    } else { col("self_illum_color") };
+    } else if additive { [0.0; 3] } else { col("self_illum_color") };
     let spec_tex = m.spec_mask_texture().and_then(|b| tc.texture(b));
     let smode = if sh.spec_mask == 3 && spec_tex.is_none() { 0 } else { sh.spec_mask } as f32;
     let at = m.param("alpha_test_map").and_then(|b| tc.texture(b));
@@ -853,6 +918,7 @@ fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue
     gm.set_h3_bsp_lanes(queue, [sh.specular_tint[0], sh.specular_tint[1], sh.specular_tint[2], sh.roughness],
         [sh.fresnel_color[0], sh.fresnel_color[1], sh.fresnel_color[2], sh.albedo_blend], c2, c3,
         [h(bdetx[0], bdetx[1]), h(bdetx[2], bdetx[3]), h(coef, sh.lobes[2]), h(sh.lobes[0], sh.lobes[1])], sh.model as f32);
+    if m.blend() == H3Blend::PremulAlpha { gm.set_blend_mode(1); }
     Some(BspPart::Drawn(gm))
 }
 
@@ -958,6 +1024,7 @@ fn upload_water_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Que
         xf("foam_texture"), xf("foam_texture_detail"), pair("foam_texture", "foam_texture_detail"),
         [f("wave_visual_damping_distance", 8.0), f("displacement_range_z", 0.0), foam_opt, opt(4)],
         [opt(6), f("globalshape_infuence_depth", 1.0), atlas.is_some() as u8 as f32, 0.0],
+        [f("refraction_texcoord_shift", 0.0), f("minimal_wave_disturbance", 0.0), 0.0, 0.0],
     ];
     // one vertex per index: the stream is per index, not per vertex
     let mm = mats.first().copied().unwrap_or(Mat4::IDENTITY);
@@ -1389,7 +1456,20 @@ pub fn build_meshes(
                 // opaque / cutout / alpha-blended surfaces: the engine's own per-pixel shader
                 if let Some(rt) = render_tag.filter(|_| !tc.notex && !tc.noalbedo) {
                     let lane = tc.lane_for(Some(rt), true);
-                    let clear = lane == Lane::Blend && { let m = tc.material(rt); m.alpha_blended() && &m.class == b"rmsh" };
+                    let m = tc.material(rt).clone();
+                    let tris = idx.len() / 3 * mats.len();
+                    // a hologram, beam or plasma: its glow, then (below) the lit colour the engine adds to it
+                    if lane == Lane::Additive && (m.is_glow() || m.overlay_opt() != 0) {
+                        lanes.push(lane, upload_glow_part(mr, &mut tc, rt, &verts, idx, &mats));
+                        st.draws += 1; st.tris += tris; st.tex_ok += 1; st.glow_parts += 1;
+                    }
+                    if lane == Lane::Additive && !m.adds_light() { continue; }
+                    if let Some(gm) = m.multiply_mode().filter(|_| lane == Lane::Blend).and_then(|mode| upload_multiply_part(mr, &mut tc, rt, &verts, idx, &mats, mode)) {
+                        lanes.push(lane, gm);
+                        st.draws += 1; st.tris += tris; st.tex_ok += 1;
+                        continue;
+                    }
+                    let clear = lane == Lane::Additive || lane == Lane::Blend && { let m = tc.material(rt); m.alpha_blended() && &m.class == b"rmsh" };
                     if clear || matches!(lane, Lane::Opaque | Lane::AlphaTest) {
                         if let Some(gm) = upload_bsp_part(mr, device, queue, &mut tc, rt, &verts, idx, &mats, atlas, place) {
                             match gm {
@@ -1750,12 +1830,13 @@ fn draw_object_groups(c: &H3Cache, groups: &[(usize, Vec<Mat4>)], mr: &MeshRende
                 let e = (s + part.index_count as usize).min(dm.indices.len());
                 if e < s + 3 { continue; }
                 let render_tag = usize::try_from(part.material).ok().and_then(|k| model.materials.get(k).copied().flatten());
-                let Some((lane, gm, textured)) = upload_object_draw(mr, tc, render_tag, &verts, &dm.indices[s..e], mats, &probes, color) else { continue };
-                if textured { st.tex_ok += 1 } else { st.flat += 1 }
-                st.draws += 1;
-                st.tris += (e - s) / 3 * mats.len();
-                lanes.push(lane, gm);
-                drawn += 1;
+                for (lane, gm, textured) in upload_object_draw(mr, tc, render_tag, &verts, &dm.indices[s..e], mats, &probes, color) {
+                    if textured { st.tex_ok += 1 } else { st.flat += 1 }
+                    st.draws += 1;
+                    st.tris += (e - s) / 3 * mats.len();
+                    lanes.push(lane, gm);
+                    drawn += 1;
+                }
             }
         }
         if drawn == 0 { *skips.entry("no decodable part").or_default() += 1; if *counts { skipped += mats.len(); } continue; }

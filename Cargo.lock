@@ -1599,7 +1599,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hms-app"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1631,18 +1631,18 @@ dependencies = [
 
 [[package]]
 name = "hms-collision"
-version = "1.9.3"
+version = "1.9.4"
 
 [[package]]
 name = "hms-mcp"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "hms-native"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "libloading",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "hms-render"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "hms-sound"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "cpal",

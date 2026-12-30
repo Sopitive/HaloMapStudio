@@ -104,8 +104,12 @@ pub fn headless_run(map_path: &str, out: &str, w: u32, h: u32) -> Result<()> {
     logln!("camera pos {:?} yaw {:.1} pitch {:.1} far {:.0}", cam.pos.to_array(), cam.yaw.to_degrees(), cam.pitch.to_degrees(), cam.far);
     // the variant's effects at scene time HMS_TIME (like the Reach path). #h3-effects
     let t = std::env::var("HMS_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0f32);
-    if let Some(v) = &loaded.variant {
-        let sites: Vec<_> = super::mvar::resolve_placed(&loaded.cache, v).0.into_iter().map(|(obje, world, slot)| super::effects::Site { datum: slot as u32, obje, world }).collect();
+    {
+        let c = &loaded.cache;
+        let mut sites: Vec<_> = loaded.variant.as_ref().map_or(Vec::new(), |v| super::mvar::resolve_placed(c, v).0).into_iter().map(|(obje, world, slot)| super::effects::Site { datum: slot as u32, obje, world }).collect();
+        // the map's own objects, which the editor lists beside the variant's
+        let own = super::objects::load_placements(c).into_iter().filter(|p| !p.never_placed() && !(loaded.variant.is_some() && super::scenario::editor_owns(c, p.class, p.palette_tag)));
+        sites.extend(own.enumerate().map(|(i, p)| super::effects::Site { datum: 0x10000 + i as u32, obje: p.palette_tag, world: super::objects::placement_matrix(&p) }));
         let mut fx = super::effects::H3Effects::default();
         let m = fx.build(&loaded.cache, &sites, super::effects::View::of(&cam), t, renderer.mesh_renderer(), &device, &queue);
         logln!("h3 effects: {} live particles in {} batches", fx.live, m.len());

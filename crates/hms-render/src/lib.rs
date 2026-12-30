@@ -331,6 +331,8 @@ pub struct SceneRenderer {
     depth_tex: wgpu::Texture,
     depth_copy_tex: wgpu::Texture,
     depth_copy_view: wgpu::TextureView,
+    color_copy_tex: wgpu::Texture,
+    color_copy_view: wgpu::TextureView,
     // HDR scene target (tonemapped into color_tex by the post pass).
     hdr_view: wgpu::TextureView,
     // Kept so a headless run can read back the LINEAR pre-tonemap scene (HMS_HDR_DUMP; the
@@ -789,6 +791,17 @@ impl SceneRenderer {
                     },
                     count: None,
                 },
+                // binding 16 = the opaque scene's colour copy (Halo 3 water refraction), textureLoad only.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 // binding 6 = scenario SimpleLights uniform (point/spot).
                 bufent(6),
                 // binding 7 = the byte-exact vMF diffuse LUT (128×128 R8, the engine's
@@ -1225,6 +1238,8 @@ impl SceneRenderer {
             depth_view,
             depth_copy_tex,
             depth_copy_view,
+            color_copy_tex,
+            color_copy_view,
             hdr_view,
             hdr_tex,
         } = make_targets(device, size, quality.scene_target(size));
@@ -1335,6 +1350,7 @@ impl SceneRenderer {
                 wgpu::BindGroupEntry { binding: 15, resource: rtgi.sun_buf().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&dps_lut_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&h4_cascade_view) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&color_copy_view) },
             ],
         });
         let camera_bg = mk_camera_bg("camera-bg", &camera_buf);
@@ -1384,6 +1400,7 @@ impl SceneRenderer {
                 wgpu::BindGroupEntry { binding: 15, resource: rtgi.sun_buf().as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&dps_lut_view) },
                         wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&h4_cascade_view) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&color_copy_view) },
                     ],
                 })
             }).collect()
@@ -1923,6 +1940,8 @@ impl SceneRenderer {
             depth_tex,
             depth_copy_tex,
             depth_copy_view,
+            color_copy_tex,
+            color_copy_view,
             hdr_view,
             hdr_tex,
             post_pipeline,
@@ -2428,6 +2447,7 @@ impl SceneRenderer {
                 wgpu::BindGroupEntry { binding: 15, resource: self.rtgi.sun_buf().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&self.dps_lut_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.h4_cascade_view) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&self.color_copy_view) },
             ],
         })
     }
@@ -3608,6 +3628,8 @@ impl SceneRenderer {
             depth_view: dv,
             depth_copy_tex: dct,
             depth_copy_view: dcv,
+            color_copy_tex: cct,
+            color_copy_view: ccv,
             hdr_view: hv,
             hdr_tex: ht,
         } = make_targets(device, size, self.quality.scene_target(size));
@@ -3622,6 +3644,8 @@ impl SceneRenderer {
         self.depth_tex = dt;
         self.depth_copy_tex = dct;
         self.depth_copy_view = dcv;
+        self.color_copy_tex = cct;
+        self.color_copy_view = ccv;
         // Rebuild the camera bind group so binding 5 points at the RESIZED depth copy.
         self.rebuild_camera_bg(device);
         self.lensfx.rebind(device, &self.camera_buf, &self.light_buf, &self.depth_copy_view, &self.lum_view);
@@ -4504,6 +4528,9 @@ impl SceneRenderer {
                 || !self.fp_holo_solid_meshes.is_empty()
                 || !self.fp_blend_meshes.is_empty()
                 || (self.quality.lens_flares && !self.lensfx.instances.is_empty());
+            if self.show_water && self.water_meshes.iter().any(|m| m.refracts) {
+                encoder.copy_texture_to_texture(self.hdr_tex.as_image_copy(), self.color_copy_tex.as_image_copy(), self.hdr_tex.size());
+            }
             if need_depth_copy {
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -4985,6 +5012,8 @@ struct Targets {
     depth_view: wgpu::TextureView,
     depth_copy_tex: wgpu::Texture,
     depth_copy_view: wgpu::TextureView,
+    color_copy_tex: wgpu::Texture,
+    color_copy_view: wgpu::TextureView,
     hdr_view: wgpu::TextureView,
     hdr_tex: wgpu::Texture,
 }
@@ -5201,7 +5230,20 @@ fn make_targets(device: &wgpu::Device, size: (u32, u32), scene: (u32, u32)) -> T
         view_formats: &[],
     });
     let depth_copy_view = depth_copy_tex.create_view(&Default::default());
+    let color_copy_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene-color-copy"),
+        size: ss_extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_HDR_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let color_copy_view = color_copy_tex.create_view(&Default::default());
     Targets {
+        color_copy_tex,
+        color_copy_view,
         color_tex,
         color_view,
         depth_tex,

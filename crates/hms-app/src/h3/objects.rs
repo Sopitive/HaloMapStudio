@@ -70,6 +70,10 @@ pub const PLACEMENT_TABLES: [PlacementTable; 11] = [
     PlacementTable { class: *b"bloc", placements: 0x5BC, palette: 0x5C8, stride: 0xB0 },
 ];
 
+/// Placement element: i16 name of the object it is attached to (-1 = none), then the parent's and its
+/// own marker (string ids).
+const PLACEMENT_PARENT_NAME: usize = 0x46;
+
 /// Placement flags bit 3: "never placed" (the object exists for scripts only).
 pub const PLACEMENT_NEVER_PLACED: u32 = 1 << 3;
 
@@ -116,21 +120,73 @@ pub fn load_placements(c: &H3Cache) -> Vec<H3Placement> {
                 Some((nn, no)) if ni >= 0 && (ni as usize) < nn => c.sid(d.u32_at(no + ni as usize * OBJECT_NAME_ELEM)),
                 _ => String::new(),
             };
-            let f = |o: usize| d.f32_at(e + o);
-            let mut scale = f(0x20);
+            let mut scale = d.f32_at(e + 0x20);
             if !(scale > 0.0) || !scale.is_finite() { scale = 1.0; }
+            let (pos, rot) = placement_pose(c, sm, e, palette_tag);
             out.push(H3Placement {
                 class,
                 palette_tag,
                 name,
-                pos: [f(8), f(12), f(16)],
-                rot: [f(0x14), f(0x18), f(0x1C)],
+                pos,
+                rot,
                 scale,
                 flags: d.u32_at(e + 4),
             });
         }
     }
     out
+}
+
+/// Where the game puts the placement element at `e`: (position, yaw / pitch / roll). One that names a
+/// parent object stands on that object's marker and its stored pose is ignored (often all zero: the
+/// carriers of Longshore, the dishes of Standoff, both on the sky). halo3.dll 0x37867C reads the
+/// parent, 0x3440C0 attaches. A parent that does not exist leaves the stored pose. #h3-parented
+pub fn placement_pose(c: &H3Cache, scnr_meta: usize, e: usize, tag: usize) -> ([f32; 3], [f32; 3]) {
+    let v = |o: usize| [0, 4, 8].map(|k| c.data().f32_at(e + o + k));
+    parented_world(c, scnr_meta, e, tag, 0).map(|m| {
+        let (_, r, t) = m.to_scale_rotation_translation();
+        (t.to_array(), basis_to_euler(r * Vec3::X, r * Vec3::Z))
+    }).unwrap_or((v(8), v(0x14)))
+}
+
+/// The inverse of `euler_to_basis`.
+fn basis_to_euler(f: Vec3, u: Vec3) -> [f32; 3] {
+    let l = u.cross(f);
+    let pitch = (-f.z).clamp(-1.0, 1.0).asin();
+    if f.x.hypot(f.y) < 1e-5 { return [(-l.x).atan2(l.y), pitch, 0.0]; }
+    [f.y.atan2(f.x), pitch, l.z.atan2(u.z)]
+}
+
+/// The world frame a placement gets from its parent; None when it has none that exists.
+fn parented_world(c: &H3Cache, sm: usize, e: usize, tag: usize, depth: usize) -> Option<Mat4> {
+    let d = c.data();
+    let name = usize::try_from(d.i16_at(e + PLACEMENT_PARENT_NAME)).ok()?;
+    if depth >= 8 { return None; }
+    let (parent, world) = named_object(c, sm, name, depth)?;
+    let marker = |tag: usize, o: usize| model_of(c, tag).and_then(|m| super::attach::marker_frame(c, m, d.u32_at(e + o))).unwrap_or(Mat4::IDENTITY);
+    Some(world * marker(parent, PLACEMENT_PARENT_NAME + 2) * marker(tag, PLACEMENT_PARENT_NAME + 6).inverse())
+}
+
+/// The object a scenario name stands for, and its world matrix: a sky (created at the origin) or a
+/// placement.
+fn named_object(c: &H3Cache, sm: usize, name: usize, depth: usize) -> Option<(usize, Mat4)> {
+    let d = c.data();
+    if let Some((n, o)) = c.block(sm + OFF_SCNR_SKIES) {
+        let hit = (0..n.min(16)).map(|i| o + i * SCNR_SKY_ELEM).find(|&s| d.i16_at(s + 0x10) as usize == name);
+        if let Some(tag) = hit.and_then(|s| c.tag_ref_of(s, b"scen")) { return Some((tag, Mat4::IDENTITY)); }
+    }
+    PLACEMENT_TABLES.iter().find_map(|t| {
+        let ((np, po), (npal, palo)) = (c.block(sm + t.placements)?, c.block(sm + t.palette)?);
+        let e = (0..np.min(0x4000)).map(|i| po + i * t.stride).find(|&e| d.i16_at(e + 2) as usize == name)?;
+        let pal = usize::try_from(d.i16_at(e)).ok().filter(|&p| p < npal)?;
+        let (_, tag) = c.tag_ref(palo + pal * PALETTE_ELEM)?;
+        let world = parented_world(c, sm, e, tag, depth + 1).unwrap_or_else(|| {
+            let (f, u) = crate::h4::objects::euler_to_basis([0x14, 0x18, 0x1C].map(|k| d.f32_at(e + k)));
+            Mat4::from_cols(f.extend(0.0), u.cross(f).extend(0.0), u.extend(0.0), Vec3::new(d.f32_at(e + 8), d.f32_at(e + 12), d.f32_at(e + 16)).extend(1.0))
+        });
+        let k = d.f32_at(e + 0x20);
+        Some((tag, if k > 0.0 && k.is_finite() { world * Mat4::from_scale(Vec3::splat(k)) } else { world }))
+    })
 }
 
 /// World matrix of a placement: columns [fwd, up x fwd, up, pos] scaled uniformly (local +X =
@@ -287,6 +343,31 @@ pub fn decode_model_mesh(c: &H3Cache, model: &H3Model, mesh_idx: usize) -> Resul
 mod tests {
     use super::super::cache::maps_dir;
     use super::*;
+
+    #[test]
+    fn euler_round_trips() {
+        for e in [[0.3f32, 0.2, -0.7], [-2.9, -1.2, 3.0], [1.0, std::f32::consts::FRAC_PI_2, 0.0], [0.5, -std::f32::consts::FRAC_PI_2, 1.0]] {
+            let (f, u) = crate::h4::objects::euler_to_basis(e);
+            let (g, v) = crate::h4::objects::euler_to_basis(basis_to_euler(f, u));
+            assert!((f - g).length() < 1e-3 && (u - v).length() < 1e-3, "{e:?}: {f} {u} -> {g} {v}");
+        }
+    }
+
+    /// Scenery attached to the sky stands on the sky's marker, far outside the play area, in the static
+    /// reader and in the editor's list alike. Reported as Longshore's "satellite dish way too big":
+    /// the parts stood in the middle of the map. #h3-parented
+    #[test]
+    fn sky_scenery_stands_at_its_marker() {
+        for (map, part, n) in [("docks", "aircraft_carrier", 2), ("bunkerworld", "sky\\dish\\dish", 3), ("midship", "cov_c", 4)] {
+            let Some(p) = super::super::cache::installed_caches().into_iter().find(|p| p.file_stem().map_or(false, |s| s == map)) else { continue };
+            let c = H3Cache::open(&p).unwrap();
+            let far = |tag: usize, pos: [f32; 3]| c.tag_name(tag).contains(part).then(|| { eprintln!("PARENTED {map} {} {pos:?}", c.tag_name(tag)); Vec3::from(pos).length() });
+            let a: Vec<f32> = load_placements(&c).iter().filter_map(|p| far(p.palette_tag, p.pos)).collect();
+            let b: Vec<f32> = super::super::scenario::scenario_layout(&c).fixed.iter().filter_map(|f| far(f.tag, f.pos)).collect();
+            assert_eq!((a.len(), b.len()), (n, n), "{map}");
+            assert!(a.iter().chain(&b).all(|d| *d > 100.0), "{map}: {a:?} {b:?}");
+        }
+    }
 
     fn open(name: &str) -> Option<H3Cache> {
         let p = maps_dir()?.join(name);

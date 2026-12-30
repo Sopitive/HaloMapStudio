@@ -5,14 +5,15 @@
 //! same state inputs, function blobs, emission shapes, render method options and shader categories. So
 //! this file only READS the Halo 3 tags into the Reach structures and lets that simulator run them
 //! (`SceneController::simulate_emitter` / `billboard_particle`). Offsets are the MCC cache's.
-//! Not drawn: mesh particles, distortion, beams, contrails, light volumes and decals.
+//! Light volumes (`ltvl`: grav lifts, man cannons, light shafts) are drawn by their own law, below, through
+//! the same particle pass. Not drawn: mesh particles, distortion, beams, contrails and decals.
 use super::cache::H3Cache;
 use super::edit::h3_tag_index;
 use crate::h4::cache::ByteRead;
 use crate::scene::{upload_particle_batch, EffectDef, EffectEventDef, EmitState, EventClock, MapFn, ParticleBatch, ParticleDef, ParticleEmitterDef, ParticleSystemDef, PropFn, SceneController};
 use glam::{Mat4, Quat, Vec3};
 use eframe::wgpu;
-use hms_render::{GpuMesh, MeshRenderer};
+use hms_render::{GpuMesh, MeshRenderer, MeshVertex};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ const EVENT: usize = 0x44;
 const SYSTEM: usize = 0x5C;
 const EMITTER: usize = 0x2F0;
 const LOCATION: usize = 0xC;
+const PART: usize = 0x60;
 
 /// The bytes a `tag_data` field at `o` points to.
 fn blob(c: &H3Cache, o: usize) -> Option<&[u8]> {
@@ -97,19 +99,31 @@ fn emitter(c: &H3Cache, b: usize) -> ParticleEmitterDef {
     }
 }
 
+/// The effect's event schedule.
+fn effect_def(c: &H3Cache, effe: usize) -> Option<Arc<EffectDef>> {
+    let (m, d) = (c.tag_meta(effe)?, c.data());
+    let (n, eo) = c.block(m + 0x2C)?;
+    let t = |o: usize| fin(d.f32_at(o)).max(0.0);
+    let events = (0..n.min(32)).map(|i| (i, eo + i * EVENT)).map(|(index, e)| EffectEventDef {
+        index, name_sid: d.u32_at(e), flags: d.u16_at(e + 4), skip: fin(d.f32_at(e + 0xC)), delay: [t(e + 0x10), t(e + 0x14)], duration: [t(e + 0x18), t(e + 0x1C)],
+    }).collect();
+    Some(Arc::new(EffectDef { flags: d.u32_at(m), fixed_seed: d.i32_at(m + 4), loop_start: d.i16_at(m + 0x18), events }))
+}
+
+/// The marker names of an effect's locations.
+fn locations(c: &H3Cache, effe_meta: usize) -> Vec<u32> {
+    c.block(effe_meta + 0x20).map_or(Vec::new(), |(n, o)| (0..n.min(64)).map(|i| c.data().u32_at(o + i * LOCATION)).collect())
+}
+
+
 /// Every particle system of an effect, with the event timing they share.
 pub fn systems_of(c: &H3Cache, effe: usize) -> Vec<ParticleSystemDef> {
     let mut out = Vec::new();
-    let (Some(m), d) = (c.tag_meta(effe), c.data()) else { return out };
-    let locs: Vec<u32> = c.block(m + 0x20).map_or(Vec::new(), |(n, o)| (0..n.min(64)).map(|i| d.u32_at(o + i * LOCATION)).collect());
-    let Some((n, eo)) = c.block(m + 0x2C) else { return out };
-    let n = n.min(32);
+    let (Some(m), Some(effect), d) = (c.tag_meta(effe), effect_def(c, effe), c.data()) else { return out };
+    let locs = locations(c, m);
+    let Some((_, eo)) = c.block(m + 0x2C) else { return out };
+    let (n, loop_start) = (effect.events.len(), effect.loop_start);
     let t = |o: usize| fin(d.f32_at(o)).max(0.0);
-    let events = (0..n).map(|i| (i, eo + i * EVENT)).map(|(index, e)| EffectEventDef {
-        index, name_sid: d.u32_at(e), flags: d.u16_at(e + 4), skip: fin(d.f32_at(e + 0xC)), delay: [t(e + 0x10), t(e + 0x14)], duration: [t(e + 0x18), t(e + 0x1C)],
-    }).collect();
-    let loop_start = d.i16_at(m + 0x18);
-    let effect = Arc::new(EffectDef { flags: d.u32_at(m), fixed_seed: d.i32_at(m + 4), loop_start, events });
     for e in 0..n {
         let eb = eo + e * EVENT;
         let Some((ns, so)) = c.block(eb + 0x38) else { continue };
@@ -194,6 +208,97 @@ pub fn particle_def(c: &H3Cache, prt3: usize) -> Option<ParticleDef> {
     })
 }
 
+/// One element of a `ltvl` tag: a row of camera-facing glow cards along the marker's forward axis.
+/// Law: halo3.dll's light volume update and the `light_volume_templates` shaders. #h3-ltvl
+struct LightVolume {
+    def: Arc<ParticleDef>,
+    length: PropFn, offset: PropFn, density: PropFn, profile_length: PropFn, thickness: PropFn, color: PropFn, alpha: PropFn, intensity: PropFn,
+    /// The colour property's function blob: its two to four colours.
+    colors: Vec<u8>,
+    /// Alpha looking down the axis / alpha from the side.
+    end_on: f32,
+}
+
+/// Property states: what a function's input byte picks.
+const VOLUME_ALONG: usize = 0;
+
+fn light_volumes(c: &H3Cache, ltvl: usize) -> Vec<LightVolume> {
+    let d = c.data();
+    let Some((n, o)) = c.tag_meta(ltvl).and_then(|m| c.block(m)) else { return Vec::new() };
+    (0..n.min(8)).map(|i| o + i * 0x17C).filter_map(|e| {
+        let mat = super::materials::load_material_at(c, ltvl, e + 4 - c.tag_meta(ltvl)?);
+        let base_map = mat.params.iter().find(|(p, _)| p == "base_map")?.1 as u32;
+        let (_, pp) = c.block(e + 4 + super::materials::OFF_RM_POSTPROCESS)?;
+        let p = |k: usize| prop(c, e + 0x4C + k * 0x20);
+        let one = || PropFn { input: 0, range: 0, modifier: 0, mod_input: 0, f: MapFn::Const(1.0), ramp: None, rc: 1.0 };
+        let id = [1.0, 1.0, 0.0, 0.0];
+        let def = ParticleDef {
+            name: c.tag_name(ltvl).to_string(), main_flags: 0, appearance: 0, billboard: 0, center: [0.0; 2], angle_fade_range: 0.0, angle_fade_cutoff: 0.0,
+            template: Vec::new(), textures: Vec::new(), floats: Vec::new(), overlays: Vec::new(), blend: d.i32_at(pp + 0x68),
+            aspect: one(), color: one(), intensity: one(), alpha: one(), anim_flags: 0, frame: one(), anim_rate: one(), palette: one(),
+            corner: [-0.5, -0.5, 1.0, 1.0], frames: vec![[0.0, 0.0, 1.0, 1.0]], albedo: 0, depth_fade_mode: 0, black_point_on: false,
+            fog_on: mat.template_opts.get(2).map_or(false, |&o| o != 0), frame_blend: false,
+            base_map, base_map2: 0, palette_map: 0, alpha_map: 0, base_xform: id, base2_xform: id, depth_fade_range: 0.0, palette_shift: 0.0, alpha_mod: 0.0,
+            scroll_base: [0.0; 2], scroll_base2: [0.0; 2], self_illum: [0.0; 4], supported: true, skip_reason: String::new(),
+        };
+        let ratio = fin(d.f32_at(e + 0x48));
+        Some(LightVolume { def: Arc::new(def), length: p(0), offset: p(1), density: p(2), profile_length: p(3), thickness: p(4), color: p(5), alpha: p(6), intensity: p(7),
+            colors: blob(c, e + 0x4C + 5 * 0x20 + 4).map(<[u8]>::to_vec).unwrap_or_default(), end_on: ratio })
+    }).collect()
+}
+
+impl LightVolume {
+    /// This frame's cards. `st` = the property states of the whole volume.
+    fn cards(&self, origin: Vec3, axis: Vec3, st: &[f32; 28], eye: Vec3, verts: &mut Vec<MeshVertex>, indices: &mut Vec<u32>) {
+        let (length, density) = (self.length.eval(st), self.density.eval(st));
+        let steps = length * density;
+        if !(density > 0.0) || !(steps >= 1.0) { return; }
+        let offset = self.offset.eval(st);
+        for i in 0..(steps as usize).min(256) {
+            let mut s = *st;
+            s[VOLUME_ALONG] = if steps > 1.0 { (i as f32 / (steps - 1.0)).min(1.0) } else { 0.0 };
+            let at = origin + axis * (i as f32 / density + offset);
+            let view = (at - eye).normalize_or_zero();
+            let cross = axis.cross(view);
+            // 0 looking down the axis, 1 from the side
+            let side = cross.length();
+            let across = cross.try_normalize().unwrap_or_else(|| view.any_orthonormal_vector());
+            let along = view.cross(across);
+            let (thick, long) = (self.thickness.eval(&s), self.profile_length.eval(&s));
+            let run = thick + (long - thick) * side;
+            // cards that overlap share the light: how many cover one point of the axis on screen
+            let shared = (run / (side / density).max(1e-6)).min(steps).max(1e-6);
+            let alpha = self.alpha.eval(&s) * self.intensity.eval(&s) * (self.end_on + (1.0 - self.end_on) * side) / shared;
+            if !(alpha > 1e-5) || !(thick > 0.0) || !(run > 0.0) { continue; }
+            let gain = self.intensity.eval(&s);
+            let rgb = MapFn::decode_color_at(&self.colors, self.color.eval(&s)).unwrap_or([1.0; 3]).map(|v| v.clamp(0.0, 1.0) * gain);
+            let base = verts.len() as u32;
+            for uv in [[0.0f32, 0.0f32], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+                verts.push(MeshVertex {
+                    pos: (at + along * ((uv[0] - 0.5) * run) + across * ((uv[1] - 0.5) * thick)).into(), normal: (-view).into(), uv, color: [rgb[0], rgb[1], rgb[2], alpha],
+                    sway: [0.0; 3], uv2: uv, tangent: [uv[0], uv[1], 0.0, 0.0], bone: [0, 0],
+                });
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+}
+
+/// A light volume an effect's event shows, and where it sits on the object.
+struct Volume { event: usize, volumes: Vec<LightVolume>, place: (Vec3, Quat) }
+
+/// The light volume parts of an effect: (event, tag, location's marker).
+fn volume_parts(c: &H3Cache, effe: usize) -> Vec<(usize, usize, u32)> {
+    let d = c.data();
+    let Some(m) = c.tag_meta(effe) else { return Vec::new() };
+    let locs = locations(c, m);
+    let Some((n, eo)) = c.block(m + 0x2C) else { return Vec::new() };
+    (0..n.min(32)).flat_map(|e| c.block(eo + e * EVENT + 0x20).map_or(Vec::new(), |(n, o)| (0..n.min(32)).map(|i| (e, o + i * PART)).collect())).filter_map(|(e, p)| {
+        let tag = c.tag_ref_of(p + 0x10, b"ltvl")?;
+        Some((e, tag, usize::try_from(d.i16_at(p + 4)).ok().and_then(|i| locs.get(i)).copied().unwrap_or(0)))
+    }).collect()
+}
+
 /// The effects an object plays by itself: (effect tag, marker string id). Halo 3 gives an effect that an
 /// object function drives (a gun's muzzle flash, an engine at speed) a "primary scale" name; those only
 /// show in use. Effect scenery exists to play its effect, so there every one counts.
@@ -208,18 +313,19 @@ pub fn effects_of(c: &H3Cache, obje: usize) -> Vec<(usize, u32)> {
     }).collect()
 }
 
-/// One effect of one object definition: its systems and where each sits on the object.
-#[derive(Clone)]
-struct Fitted { systems: Arc<Vec<ParticleSystemDef>>, places: Vec<(Vec3, Quat)> }
+/// One effect of one object definition: its systems and light volumes, and where each sits on the object.
+struct Fitted { effect: Arc<EffectDef>, systems: Arc<Vec<ParticleSystemDef>>, places: Vec<(Vec3, Quat)>, volumes: Vec<Volume> }
 
 fn fit(c: &H3Cache, obje: usize) -> Vec<Fitted> {
     let model = super::objects::model_of(c, obje);
     let frame = |sid: u32| model.and_then(|m| super::attach::marker_frame(c, m, sid)).map(|f| { let (_, r, t) = f.to_scale_rotation_translation(); (t, r) });
-    effects_of(c, obje).into_iter().map(|(e, marker)| {
+    effects_of(c, obje).into_iter().filter_map(|(e, marker)| {
+        let place = |sid: u32| frame(sid).or_else(|| frame(marker)).unwrap_or((Vec3::ZERO, Quat::IDENTITY));
         let systems = systems_of(c, e);
-        let places = systems.iter().map(|s| frame(s.loc_sid).or_else(|| frame(marker)).unwrap_or((Vec3::ZERO, Quat::IDENTITY))).collect();
-        Fitted { systems: Arc::new(systems), places }
-    }).filter(|f| !f.systems.is_empty()).collect()
+        let places = systems.iter().map(|s| place(s.loc_sid)).collect();
+        let volumes = volume_parts(c, e).into_iter().map(|(event, tag, sid)| Volume { event, volumes: light_volumes(c, tag), place: place(sid) }).collect();
+        Some(Fitted { effect: effect_def(c, e)?, systems: Arc::new(systems), places, volumes })
+    }).filter(|f| !f.systems.is_empty() || !f.volumes.is_empty()).collect()
 }
 
 /// Where an object plays its effects.
@@ -243,6 +349,9 @@ impl View {
         View { pos: c.pos, fwd, right, up: right.cross(fwd).normalize() }
     }
 }
+
+/// Batch keys of light volumes; a particle batch is keyed by its definition's tag index.
+const VOLUME_BATCH: u32 = 1 << 31;
 
 /// The running effects of one viewport.
 #[derive(Default)]
@@ -268,7 +377,7 @@ impl H3Effects {
         for s in sites {
             for (k, fx) in self.fitted(c, s.obje).iter().enumerate() {
                 let seed = (s.datum as u64) << 8 ^ (k as u64) << 56 ^ 0x4833;
-                let effect = fx.systems[0].effect.clone();
+                let effect = fx.effect.clone();
                 let mut clock = self.clocks.remove(&seed).unwrap_or_else(|| EventClock::new(if effect.fixed_seed != 0 { effect.fixed_seed as u32 as u64 } else { seed }));
                 clock.advance(&effect, t);
                 let axis = |v: Vec3| s.world.transform_vector3(v);
@@ -285,6 +394,24 @@ impl H3Effects {
                         let b: &mut ParticleBatch = out.entry(sys.prt3).or_insert_with(|| ParticleBatch { def: def.clone(), verts: Vec::new(), indices: Vec::new(), count: 0 });
                         for p in &live { SceneController::billboard_particle(p, &def, def.billboard, axis(Vec3::Z), axis(Vec3::X), axis(Vec3::Y), view.pos, view.right, view.up, e.uv_scroll, t, &mut b.verts, &mut b.indices); }
                         b.count += live.len();
+                    }
+                }
+                for v in &fx.volumes {
+                    let Some(w) = clock.windows.iter().rev().find(|w| w.event == v.event && w.start <= t && t < w.end) else { continue };
+                    let mut st = [0f32; 28];
+                    // game time, age, random, correlation 1 / 2, LOD, effect A / B scale
+                    st[1] = t;
+                    st[2] = if w.len.is_finite() && w.len > 0.0 { ((t - w.start) / w.len).clamp(0.0, 1.0) } else { 0.0 };
+                    let roll = |k: u64| crate::scene::SplitMix64::new(seed ^ (w.iteration as u64) << 32 ^ k).unit();
+                    (st[3], st[4], st[5]) = (roll(3), roll(4), roll(5));
+                    (st[6], st[7], st[8]) = (1.0, 1.0, 1.0);
+                    let origin = s.world.transform_point3(v.place.0);
+                    let dir = axis(v.place.1 * Vec3::X).normalize_or_zero();
+                    for l in &v.volumes {
+                        let b = out.entry(VOLUME_BATCH | l.def.base_map << 1 | l.def.fog_on as u32).or_insert_with(|| ParticleBatch { def: l.def.clone(), verts: Vec::new(), indices: Vec::new(), count: 0 });
+                        let before = b.verts.len();
+                        l.cards(origin, dir, &st, view.pos, &mut b.verts, &mut b.indices);
+                        b.count += (b.verts.len() - before) / 4;
                     }
                 }
                 self.clocks.insert(seed, clock);
@@ -320,6 +447,43 @@ impl H3Effects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every light volume the maps' own objects play draws cards: finite, no longer than the volume says,
+    /// lined up along its axis, all facing the camera. #h3-ltvl
+    #[test]
+    fn light_volumes_draw_along_their_axis() {
+        let mut maps = 0;
+        for p in super::super::cache::installed_caches() {
+            let Ok(c) = H3Cache::open(&p) else { continue };
+            let map = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let mut seen = std::collections::HashSet::new();
+            for pl in super::super::objects::load_placements(&c) {
+                let world = super::super::objects::placement_matrix(&pl);
+                for v in fit(&c, pl.palette_tag).iter().flat_map(|f| &f.volumes) {
+                    assert!(!v.volumes.is_empty(), "{map}: {} has an empty light volume", c.tag_name(pl.palette_tag));
+                    let (at, dir) = (world.transform_point3(v.place.0), world.transform_vector3(v.place.1 * Vec3::X).normalize());
+                    for l in &v.volumes {
+                        let mut st = [0f32; 28];
+                        (st[3], st[4], st[5], st[6], st[7], st[8]) = (0.5, 0.5, 0.5, 1.0, 1.0, 1.0);
+                        let eye = at + dir.any_orthonormal_vector() * 20.0;
+                        let (mut vs, mut is) = (Vec::new(), Vec::new());
+                        l.cards(at, dir, &st, eye, &mut vs, &mut is);
+                        let (len, off) = (l.length.eval(&st), l.offset.eval(&st));
+                        if seen.insert((pl.palette_tag, l.def.base_map)) { println!("LVP {map} {} at {at:.1} dir {dir:.2} length {len} cards {} thick {:.2} blend {} fog {}", c.tag_name(pl.palette_tag), vs.len() / 4, l.thickness.eval(&st), l.def.blend, l.def.fog_on); }
+                        assert_eq!(l.def.blend, 9, "{map}: {}", l.def.name);
+                        for q in vs.chunks_exact(4) {
+                            let m = q.iter().fold(Vec3::ZERO, |a, v| a + Vec3::from(v.pos)) / 4.0;
+                            let along = (m - at).dot(dir);
+                            assert!(m.is_finite() && (m - at - dir * along).length() < 1e-2 && along > off - 1e-2 && along < off + len + 1e-2, "{map}: {} card at {m} (along {along} of {len})", l.def.name);
+                            assert!(q.iter().all(|v| (Vec3::from(v.pos) - m).dot(m - eye).abs() < 1e-1 * (m - eye).length() && v.color.iter().all(|x| x.is_finite() && *x >= 0.0)));
+                        }
+                        maps += (!vs.is_empty()) as usize;
+                    }
+                }
+            }
+        }
+        assert!(maps > 0 || super::super::cache::installed_caches().is_empty());
+    }
 
     /// Every effect row of the palette on every installed map: its tags decode to sane numbers, and the
     /// simulator puts live, finite, plausibly sized particles near the object. Names what draws nothing.
