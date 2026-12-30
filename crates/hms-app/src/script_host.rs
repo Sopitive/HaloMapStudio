@@ -3224,6 +3224,7 @@ impl ScriptHost {
                 Ok(self.flags_status())
             }
             // Run-local (not persisted from a batch run), like the flag globals.
+            EditorCommand::SoundEffects(_) => Err("soundfx: Halo 3 maps in the editor only".into()),
             EditorCommand::MapSpawns(set) => {
                 if let Some(on) = set { self.set_map_spawns(on); }
                 Ok(self.map_spawns_status())

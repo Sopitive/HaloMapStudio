@@ -1129,7 +1129,7 @@ pub fn build_meshes(
                     } else { None };
                     let wlm = if std::env::var("HMS_H4_WATER_NOLM").is_ok() { None } else { lm.map(|ag| ag.inputs()) }; // probe
                     if let Ok(c) = std::env::var("HMS_H4_WATER_CAT") { let v: Vec<f32> = c.split(',').filter_map(|x| x.trim().parse().ok()).collect(); if v.len() == 4 { wp.cat = [v[0], v[1], v[2], v[3]]; } } // probe
-                    mr.upload_water_mesh(device, queue, &wverts, indices, wtex.as_ref(), None, &wp, None, None, None, wlm)
+                    mr.upload_water_mesh(device, queue, &wverts, indices, wtex.as_ref(), None, &wp, None, None, None, wlm, None)
                 } else if let Some(b) = bnd {
                     upload_part_boundary(&mut tc, mr, part_verts, indices, mats, &b, &mut stats)
                 } else if h4_lane {

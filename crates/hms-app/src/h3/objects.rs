@@ -224,7 +224,7 @@ pub fn load_model(c: &H3Cache, mode_tag: usize) -> Result<H3Model> {
         if let Some((pc, pp)) = c.block(e) {
             for k in 0..pc.min(4096) {
                 let p = pp + k * PART_ELEM;
-                m.parts.push(Part { material: d.i16_at(p), index_start: d.u16_at(p + 4) as u32, index_count: d.u16_at(p + 6) as u32 });
+                m.parts.push(Part::read(d, p));
             }
         }
         for k in 0..8 { m.vb[k] = d.i16_at(e + 0x18 + k * 2); }

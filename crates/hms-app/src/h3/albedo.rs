@@ -58,6 +58,14 @@ pub struct Img {
     pub h: u32,
     /// RGBA8, `w * h * 4` bytes.
     pub px: Vec<u8>,
+    /// Stored on the linear colour curve: the bytes are linear light, not gamma.
+    pub linear: bool,
+}
+
+impl Img {
+    /// A stored colour value as linear light.
+    #[inline]
+    fn lin(&self, v: f32) -> f32 { if self.linear { v } else { to_linear(v) } }
 }
 
 impl Img {
@@ -87,7 +95,7 @@ impl Img {
                 let at = |dx: usize, dy: usize| img.px[((y * 2 + dy).min(img.h as usize - 1) * img.w as usize + (x * 2 + dx).min(img.w as usize - 1)) * 4 + k] as u32;
                 px[(y * w as usize + x) * 4 + k] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
             } } }
-            img = std::sync::Arc::new(Img { w, h, px });
+            img = std::sync::Arc::new(Img { w, h, px, linear: img.linear });
             s *= 0.5;
         }
         img
@@ -106,6 +114,7 @@ pub(super) fn decode_rgba_bytes(info: &BitmapInfo, bytes: &[u8]) -> Option<Img> 
     if info.kind != 0 || info.w == 0 || info.h == 0 { return None; }
     let (w, h) = (info.w as u32, info.h as u32);
     let n = (w as usize) * (h as usize) * 4;
+    let linear = info.curve == super::bitmaps::CURVE_LINEAR;
     let mut px = vec![255u8; n];
     match info.format {
         0x0E => decode_bc(bytes, w, h, &mut px, 8, false),
@@ -132,7 +141,7 @@ pub(super) fn decode_rgba_bytes(info: &BitmapInfo, bytes: &[u8]) -> Option<Img> 
         }
         _ => return None,
     }
-    Some(Img { w, h, px })
+    Some(Img { w, h, px, linear })
 }
 
 /// BC1 (`block = 8`) / BC2 / BC3 (`block = 16`) colour blocks into RGBA8. `bc3_alpha` decodes the
@@ -288,14 +297,14 @@ pub fn composite(c: &H3Cache, m: &H3Material, cache: &mut HashMap<usize, Option<
                     Some((img, xf)) => {
                         let (sx, sy) = (if xf[0].abs() > 1e-6 { xf[0] } else { 1.0 }, if xf[1].abs() > 1e-6 { xf[1] } else { 1.0 });
                         let t = img.at(mu * sx + xf[2], mv * sy + xf[3]);
-                        [to_linear(t[0]), to_linear(t[1]), to_linear(t[2]), t[3]]
+                        [img.lin(t[0]), img.lin(t[1]), img.lin(t[2]), t[3]]
                     }
                     None => [1.0, 1.0, 1.0, 1.0],
                 }
             };
             let bi = ((y as usize) * ow as usize + x as usize) * 4;
             let bp = &base.px[bi..bi + 4];
-            let b = [to_linear(bp[0] as f32 / 255.0), to_linear(bp[1] as f32 / 255.0), to_linear(bp[2] as f32 / 255.0), bp[3] as f32 / 255.0];
+            let b = [base.lin(bp[0] as f32 / 255.0), base.lin(bp[1] as f32 / 255.0), base.lin(bp[2] as f32 / 255.0), bp[3] as f32 / 255.0];
             let s1 = smp(&d1);
             let s2 = smp(&d2);
             let s3 = smp(&d3);

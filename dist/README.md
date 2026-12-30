@@ -1,4 +1,4 @@
-# Halo Map Studio 1.9.2
+# Halo Map Studio 1.9.3
 
 A standalone map viewer and Forge editor for Halo: Reach, Halo 3, Halo 4 and
 Halo 2 Anniversary from the Master Chief Collection on PC. It reads your installed game's map files directly and renders

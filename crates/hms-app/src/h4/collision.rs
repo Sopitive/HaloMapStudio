@@ -220,10 +220,10 @@ impl HullGeom {
         }
         out
     }
-    fn push_tri(&mut self, a: u32, b: u32, c: u32) {
+    pub(crate) fn push_tri(&mut self, a: u32, b: u32, c: u32) {
         self.indices.extend_from_slice(&[a, b, c]);
     }
-    fn base(&self) -> u32 { self.verts.len() as u32 }
+    pub(crate) fn base(&self) -> u32 { self.verts.len() as u32 }
 }
 
 // ---- node transforms -------------------------------------------------------------------------
@@ -587,7 +587,7 @@ fn emit_box(d: &[u8], e: usize, m: &Mat4, out: &mut HullGeom) {
     for f in BOX_FACES { out.push_tri(base + f[0], base + f[1], base + f[2]); }
 }
 
-fn emit_sphere(centre: Vec3, r: f32, m: &Mat4, out: &mut HullGeom) {
+pub(crate) fn emit_sphere(centre: Vec3, r: f32, m: &Mat4, out: &mut HullGeom) {
     if !centre.is_finite() || !r.is_finite() || r <= 0.0 || r > 1.0e5 { return; }
     let base = out.base();
     for i in 0..=SPHERE_STACKS {
@@ -609,7 +609,7 @@ fn emit_sphere(centre: Vec3, r: f32, m: &Mat4, out: &mut HullGeom) {
     }
 }
 
-fn emit_pill(bottom: Vec3, top: Vec3, r: f32, m: &Mat4, out: &mut HullGeom) {
+pub(crate) fn emit_pill(bottom: Vec3, top: Vec3, r: f32, m: &Mat4, out: &mut HullGeom) {
     if !(bottom.is_finite() && top.is_finite()) || !r.is_finite() || r <= 0.0 || r > 1.0e5 { return; }
     let axis = top - bottom;
     let len = axis.length();
@@ -664,7 +664,7 @@ fn emit_polyhedron(c: &H4Cache, sb: &ShapeBlocks, pe: usize, pi: usize, m: &Mat4
 /// Brute-force convex hull: a vertex triple is a face when every other vertex is on one side of
 /// its plane. O(n^3) with a tiny n (Halo 4's biggest polyhedron is well under the cap); above the
 /// cap the AABB box stands in, which is still a usable overlay.
-fn hull_triangulate(pts: &[Vec3], m: &Mat4, out: &mut HullGeom) {
+pub(crate) fn hull_triangulate(pts: &[Vec3], m: &Mat4, out: &mut HullGeom) {
     let n = pts.len();
     if n < 3 { return; }
     if n == 3 {

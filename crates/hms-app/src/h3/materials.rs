@@ -48,6 +48,8 @@ pub const OFF_RMT2_FLOATS: usize = 0x48;   // stringid per float constant, 0x4 s
 /// time_period; tag_data function }` - the classic `render_method_animated_parameter_block` with
 /// the postprocess `type` word in front. #h3-sky-anim
 pub const PP_FUNCTIONS: usize = 0x5C;
+/// The postprocess routing block, one `{ u16 register; u8 function; u8 float constant }` per animated register.
+pub const PP_ROUTING: usize = 0x50;
 pub const PP_FUNC_ELEM: usize = 0x24;
 pub const PP_FUNC_PERIOD: usize = 0x0C;
 pub const PP_FUNC_DATA: usize = 0x10;   // tag_data {size, flags, stream_off, address, definition}
@@ -154,6 +156,18 @@ impl H3Material {
         self.params.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, b)| *b)
     }
     /// A named float constant (`albedo_color`, ...).
+    /// The animations that drive one float constant.
+    pub fn anims_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a H3AnimParam> + 'a {
+        self.anim.iter().filter(move |a| self.floats.get(a.target as usize).map_or(false, |f| f.0 == name))
+    }
+    /// The uv scroll (per second) of one texture's transform.
+    pub fn scroll_of(&self, name: &str) -> [f32; 2] {
+        let mut r = [0.0; 2];
+        for a in self.anims_of(name).filter(|a| a.period.abs() > 1e-3 && (a.value - a.from).is_finite()) {
+            match a.kind { ANIM_TRANSLATION_X => r[0] = (a.value - a.from) / a.period, ANIM_TRANSLATION_Y => r[1] = (a.value - a.from) / a.period, _ => {} }
+        }
+        r
+    }
     pub fn float(&self, name: &str) -> Option<[f32; 4]> {
         self.floats.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| *v)
     }
@@ -170,6 +184,7 @@ pub const MM_DIFFUSE_ONLY: u8 = 0;
 pub const MM_COOK_TORRANCE: u8 = 1;
 pub const MM_NONE: u8 = 4;
 pub const MM_FOLIAGE: u8 = 3;
+pub const MM_GLASS: u8 = 5;
 
 /// The engine's cook-torrance / environment constants of one Halo 3 render method - the
 /// `cook_torrance_fx.hlsl` PARAMs the shipped shader reads (all present as named postprocess
@@ -250,6 +265,11 @@ impl H3Material {
         if let Some(v) = f1("glancing_specular_power") { s.lobes[1] = v.max(0.0); }
         if let Some(v) = f1("fresnel_curve_steepness") { s.lobes[2] = v.max(0.0); }
         if let Some(v) = f1("analytical_anti_shadow_control") { s.lobes[3] = v.max(0.0); }
+        // glass: the fresnel slot carries [coefficient, curve steepness, curve bias]
+        if s.model == MM_GLASS {
+            let v = |n: &str, d: f32| f1(n).unwrap_or(d);
+            s.fresnel_color = [v("fresnel_coefficient", 0.1), v("fresnel_curve_steepness", 5.0), v("fresnel_curve_bias", 0.0)];
+        }
         // `albedo_specular_tint_blend` is two_lobe_phong's albedo_blend
         if self.float("albedo_blend").is_none() {
             if let Some(v) = f1("albedo_specular_tint_blend") { s.albedo_blend = v; }
@@ -263,6 +283,15 @@ impl H3Material {
     pub fn spec_mask_texture(&self) -> Option<usize> {
         self.param("specular_mask_texture").or_else(|| self.param("specular_mask_map"))
     }
+
+    /// The mask's own tiling, `[0, 0]` when it follows the base map.
+    pub fn spec_mask_tile(&self) -> [f32; 2] {
+        let x = self.xform("specular_mask_texture");
+        if self.spec_mask_texture().is_some() && x[0] > 0.0 && x[1] > 0.0 { [x[0], x[1]] } else { [0.0; 2] }
+    }
+
+    /// Straight or premultiplied alpha blend: the surface's own shader draws it and returns the opacity.
+    pub fn alpha_blended(&self) -> bool { matches!(self.blend(), H3Blend::AlphaBlend | H3Blend::PremulAlpha) }
 
     /// The `environment_map` cube sampler (environment_mapping per_pixel / from_flat_texture).
     pub fn env_map(&self) -> Option<usize> { self.param("environment_map") }
@@ -280,6 +309,10 @@ pub struct H3AnimParam {
     pub fn_type: u8,
     /// The constant function's output (`+-1` on every shipped sky layer = one full uv wrap).
     pub value: f32,
+    /// The function's other end (its value at the start of the period).
+    pub from: f32,
+    /// The float constant (index into `H3Material::floats`) it drives, from the postprocess routing; -1 unknown.
+    pub target: i16,
 }
 
 impl H3AnimParam {
@@ -415,15 +448,23 @@ pub fn load_material_at(c: &H3Cache, render_tag: usize, off: usize) -> H3Materia
                     let e = fo + i * PP_FUNC_ELEM;
                     let kind = d.u32_at(e);
                     let period = d.f32_at(e + PP_FUNC_PERIOD);
-                    let (mut fn_type, mut value) = (0u8, 0.0f32);
+                    let (mut fn_type, mut value, mut from) = (0u8, 0.0f32, 0.0f32);
                     let size = d.u32_at(e + PP_FUNC_DATA) as usize;
                     if (12..=4096).contains(&size) {
                         if let Some(o) = c.meta_off(d.u32_at(e + PP_FUNC_DATA + 0xC)).filter(|o| o + 12 <= d.len()) {
                             fn_type = d.u8_at(o);
                             value = d.f32_at(o + 8);
+                            from = d.f32_at(o + 4);
                         }
                     }
-                    m.anim.push(H3AnimParam { kind, period, fn_type, value });
+                    m.anim.push(H3AnimParam { kind, period, fn_type, value, from, target: -1 });
+                }
+                // routing: { register, function index, float constant index }
+                if let Some((rn, ro)) = c.block(po + PP_ROUTING) {
+                    for i in 0..rn.min(1024) {
+                        let (f, k) = (d.u8_at(ro + i * 4 + 2) as usize, d.u8_at(ro + i * 4 + 3));
+                        if let Some(a) = m.anim.get_mut(f).filter(|_| (k as usize) < m.floats.len()) { a.target = k as i16; }
+                    }
                 }
             }
             m.from_postprocess = true;
@@ -691,9 +732,9 @@ mod tests {
         if checked == 0 { eprintln!("skip: no halo3 maps"); return }
         // the layer assignment: one X and one Y per layer, a repeat starts the next layer
         let r = layer_scroll_rates(&[
-            H3AnimParam { kind: 5, period: 40.0, fn_type: 0, value: -1.0 },
-            H3AnimParam { kind: 6, period: 40.0, fn_type: 0, value: -1.0 },
-            H3AnimParam { kind: 6, period: 60.0, fn_type: 0, value: -1.0 },
+            H3AnimParam { kind: 5, period: 40.0, fn_type: 0, value: -1.0, from: 0.0, target: -1 },
+            H3AnimParam { kind: 6, period: 40.0, fn_type: 0, value: -1.0, from: 0.0, target: -1 },
+            H3AnimParam { kind: 6, period: 60.0, fn_type: 0, value: -1.0, from: 0.0, target: -1 },
         ]);
         assert!((r[0][0] + 0.025).abs() < 1e-6 && (r[0][1] + 0.025).abs() < 1e-6, "{r:?}");
         assert!(r[1][0] == 0.0 && (r[1][1] + 1.0 / 60.0).abs() < 1e-6, "{r:?}");
@@ -739,8 +780,8 @@ mod tests {
     /// guardian - template, textures and the named float constants the water pass needs.
     #[test]
     fn water_materials_probe() {
-        for map in ["riverworld.map", "guardian.map", "construct.map", "zanzibar.map"] {
-            let Some(c) = maps_dir().map(|d| d.join(map)).filter(|p| p.is_file()).and_then(|p| H3Cache::open(&p).ok()) else { continue };
+        for map in ["riverworld", "construct", "guardian", "snowbound", "isolation", "zanzibar", "sidewinder", "chillout", "armory", "bunkerworld", "deadlock", "descent", "lockout", "spacecamp", "docks", "fortress", "ghosttown", "midship", "sandbox", "warehouse", "cyberdyne", "chill", "salvation", "shrine"] {
+            let Some(c) = maps_dir().map(|d| d.join(format!("{map}.map"))).filter(|p| p.is_file()).and_then(|p| H3Cache::open(&p).ok()) else { continue };
             for t in c.find_tags(b"rmw ") {
                 let m = load_material(&c, t);
                 eprintln!("{map} rmw {} opts {:?} textures {:?} floats {:?}", m.name.rsplit('\\').next().unwrap_or(""), m.template_opts,
@@ -776,3 +817,73 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod water_cube_tests {
+    /// Of all 720 face orders, the one uploaded (`scene::CUBE_ORDER`) is the one whose face edges meet
+    /// (Direct3D face axes): the water maps' cubes and the rooms' baked ones (cubes.rs).
+    #[test]
+    fn water_cube_faces_meet_in_the_uploaded_order() {
+        let Some(maps) = crate::h3::cache::maps_dir() else { return };
+        use crate::h3::bitmaps::*;
+        // (major axis, u axis, v axis) of +X -X +Y -Y +Z -Z; texel (u, v) in [-1, 1], v down
+        let ax: [[[f32; 3]; 3]; 6] = [
+            [[1., 0., 0.], [0., 0., -1.], [0., -1., 0.]], [[-1., 0., 0.], [0., 0., 1.], [0., -1., 0.]],
+            [[0., 1., 0.], [1., 0., 0.], [0., 0., 1.]], [[0., -1., 0.], [1., 0., 0.], [0., 0., -1.]],
+            [[0., 0., 1.], [1., 0., 0.], [0., -1., 0.]], [[0., 0., -1.], [-1., 0., 0.], [0., -1., 0.]]];
+        let dir = |f: usize, u: f32, v: f32| -> [f32; 3] { std::array::from_fn(|k| ax[f][0][k] + u * ax[f][1][k] + v * ax[f][2][k]) };
+        let dot = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).map(|x| x.0 * x.1).sum::<f32>();
+        for (map, want) in [("zanzibar", "zanzibar_water"), ("deadlock", "deadlock_water"), ("riverworld", "river"), ("docks", "dock_water_2"), ("guardian", ""), ("bunkerworld", ""), ("shrine", "")] {
+            let Ok(c) = super::H3Cache::open(&maps.join(format!("{map}.map"))) else { continue };
+            let b = if want.is_empty() { c.find_tags(b"bitm").into_iter().find(|t| c.tag_name(*t).ends_with(&format!("{map}_{map}_cubemaps"))).unwrap() } else {
+                let Some(m) = c.find_tags(b"rmw ").into_iter().map(|t| super::load_material(&c, t)).find(|m| m.name.contains(want)) else { continue };
+                m.param("environment_map").unwrap()
+            };
+            let (i, faces) = cube_faces(&c, b, 0).unwrap();
+            let one = BitmapInfo { kind: 0, ..i };
+            let g: Vec<_> = (0..6).map(|k| crate::h3::albedo::decode_rgba_bytes(&one, &faces[k]).unwrap()).collect();
+            let n = i.w as usize;
+            // edge pairs: (face, texel) <-> (neighbour, texel) through the shared direction
+            let mut pairs = Vec::new();
+            for f in 0..6 { for e in 0..4 { for t in (0..n).step_by(4) {
+                let w = (t as f32 + 0.5) / n as f32 * 2.0 - 1.0; let o = 1.0 - 1.0 / n as f32;
+                let (u, v) = [(w, -o), (w, o), (-o, w), (o, w)][e];
+                let d = dir(f, u * if e > 1 { (1.0 + 2.0 / n as f32) / o } else { 1.0 }, v * if e < 2 { (1.0 + 2.0 / n as f32) / o } else { 1.0 });
+                let h = (0..6).max_by(|a, b| dot(&d, &ax[*a][0]).total_cmp(&dot(&d, &ax[*b][0]))).unwrap();
+                let s = dot(&d, &ax[h][0]);
+                let q = |v: f32| (((v / s + 1.0) * 0.5 * n as f32) as usize).min(n - 1);
+                let p = |v: f32| (((v + 1.0) * 0.5 * n as f32) as usize).min(n - 1);
+                pairs.push((f, p(v) * n + p(u), h, q(dot(&d, &ax[h][2])) * n + q(dot(&d, &ax[h][1]))));
+            } } }
+            let mut res = Vec::new();
+            let mut perm = [0usize; 6];
+            for code in 0..46656usize { let mut x = code; let mut seen = 0; for q in 0..6 { perm[q] = x % 6; seen |= 1 << perm[q]; x /= 6; } if seen != 63 { continue; }
+                let err: u64 = pairs.iter().map(|(f, a, h, b)| (0..3).map(|q| (g[perm[*f]].px[a * 4 + q] as i64 - g[perm[*h]].px[b * 4 + q] as i64).unsigned_abs()).sum::<u64>()).sum();
+                res.push((err as f64 / pairs.len() as f64 / 3.0, perm)); }
+            res.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(res[0].1, [0, 1, 2, 3, 4, 5], "{map}: best {:?}", &res[..3]);
+        }
+    }
+}
+#[cfg(test)]
+mod curve_tests {
+    /// A detail map averages the grey that DETAIL_MULTIPLIER turns into 1. Decoded by its own curve that holds
+    /// for the linear maps as well as the gamma ones; read as gamma, the linear ones land about five times low.
+    #[test]
+    fn linear_detail_maps_average_like_gamma_ones() {
+        let Some(dir) = crate::h3::cache::maps_dir() else { return };
+        let Some(c) = Some(dir.join("zanzibar.map")).filter(|p| p.is_file()).and_then(|p| super::H3Cache::open(&p).ok()) else { return };
+        let mut seen = std::collections::HashSet::new();
+        let mut v: [Vec<f32>; 3] = Default::default(); // gamma maps, linear maps, linear maps misread as gamma
+        for t in c.find_tags(b"rmsh") {
+            let Some(b) = super::load_material(&c, t).param("detail_map").filter(|b| seen.insert(*b)) else { continue };
+            let Some(img) = crate::h3::albedo::decode_rgba(&c, b) else { continue };
+            let mean = |f: &dyn Fn(f32) -> f32| img.px.chunks_exact(4).map(|p| f(p[1] as f32 / 255.0)).sum::<f32>() / (img.px.len() / 4) as f32 * crate::h3::albedo::DETAIL_MULTIPLIER;
+            if img.linear { v[1].push(mean(&|x| x)); v[2].push(mean(&|x| x.powf(2.2))); } else { v[0].push(mean(&|x| x.powf(2.2))); }
+        }
+        let med = |v: &mut Vec<f32>| { v.sort_by(f32::total_cmp); v[v.len() / 2] };
+        assert!(v[0].len() > 5 && v[1].len() > 5, "{} gamma, {} linear", v[0].len(), v[1].len());
+        let [g, l, wrong] = v.each_mut().map(med);
+        eprintln!("detail x DM median: gamma {g:.2}, linear {l:.2}, linear misread {wrong:.2}");
+        assert!((0.5..2.0).contains(&g) && (0.5..2.0).contains(&l) && wrong < 0.5, "gamma {g}, linear {l}, misread {wrong}");
+    }
+}

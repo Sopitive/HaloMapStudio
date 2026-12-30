@@ -256,7 +256,7 @@ fn upload_object_draw(mr: &MeshRenderer, tc: &mut TexCtx, render_tag: Option<usi
         if tc.material(rt).is_glow() { return Some((Lane::Additive, upload_glow_part(mr, tc, rt, verts, idx, mats), true)); }
         if tc.alpha_cut(rt) { return None }
         // the object lane applies detail_map / albedo_color itself, so it takes the bare base map
-        tex = tc.material(rt).base.and_then(|b| tc.texture(b));
+        tex = tc.material(rt).base.and_then(|b| tc.color_texture(b));
         if tex.is_none() {
             match tc.constant_color(rt) { ConstColor::Cut => return None, // the opaque object lane multiplies by albedo_color itself; the others do not
                 ConstColor::Color(v) => tex = Some(if tc.material(rt).blend() == H3Blend::Opaque { tc.white.clone() } else { v }), ConstColor::NotConstant => {} }
@@ -526,6 +526,8 @@ pub(super) struct TexCtx {
     /// Composited BSP albedo, keyed by render-method tag (`albedo.rs`): the engine
     /// `calc_albedo_*_ps` product of base x detail layers, NOT the bare `base_map`. #h3-albedo
     albedo_cache: HashMap<usize, Option<wgpu::TextureView>>,
+    /// Colour maps stored on the linear curve, encoded (see `color_texture`).
+    linear_cache: HashMap<usize, Option<wgpu::TextureView>>,
     /// Decoded mip-0 images the composite reads, keyed by `bitm` tag (detail maps are shared
     /// between dozens of materials, so decoding each one once matters).
     img_cache: HashMap<usize, Option<Arc<super::albedo::Img>>>,
@@ -552,6 +554,9 @@ pub(super) struct TexCtx {
     /// constant-colour parts bound / cut away, for the build log.
     pub(super) const_bound: usize,
     pub(super) const_cut: usize,
+    /// The map's baked environment cubes, and every cube uploaded so far by (bitmap, image).
+    rooms: super::cubes::Rooms,
+    cubes: HashMap<(usize, usize), Option<wgpu::TextureView>>,
     /// HMS_H3_ONLYMAT=<substring>: draw only the BSP parts whose material name / class
     /// contains it (print-only isolation diagnostic).
     onlymat: Option<String>,
@@ -562,8 +567,9 @@ impl TexCtx {
     pub(super) fn new(c: Arc<H3Cache>, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let grey = hms_render::upload_texture_rgba(device, queue, &[128, 128, 128, 255], 1, 1).0;
         let white = hms_render::upload_texture_rgba(device, queue, &[255, 255, 255, 255], 1, 1).0;
-        TexCtx { c, device: device.clone(), queue: queue.clone(), mat_cache: HashMap::new(), tex_cache: HashMap::new(),
-            albedo_cache: HashMap::new(), img_cache: HashMap::new(), noalbedo: std::env::var("HMS_H3_NOALBEDO").is_ok(), alb_made: 0, alb_plain: 0,
+        let rooms = super::cubes::Rooms::load(&c);
+        TexCtx { c, rooms, cubes: HashMap::new(), device: device.clone(), queue: queue.clone(), mat_cache: HashMap::new(), tex_cache: HashMap::new(),
+            albedo_cache: HashMap::new(), linear_cache: HashMap::new(), img_cache: HashMap::new(), noalbedo: std::env::var("HMS_H3_NOALBEDO").is_ok(), alb_made: 0, alb_plain: 0,
             notex: std::env::var("HMS_H3_NOTEX").is_ok(), matdiag: std::env::var("HMS_H3_MATDIAG").is_ok(), noat: std::env::var("HMS_H3_NOAT").is_ok(),
             noterrain: std::env::var("HMS_H3_NOTERRAIN").is_ok(), grey, white,
             const_color: HashMap::new(), at_alpha: HashMap::new(), const_bound: 0, const_cut: 0,
@@ -581,6 +587,19 @@ impl TexCtx {
             Err(e) => { if matdiag { eprintln!("  H3TEX fail {}: {e}", c.tag_name(bitm).rsplit('\\').next().unwrap_or("")); } None }
         }).clone()
     }
+    /// The uploaded view of a COLOUR map, gamma-encoded as every shader here expects. A bitmap on the linear
+    /// curve (3) is encoded at upload; read as gamma it came out about five times too dark. #h3-curve
+    pub(super) fn color_texture(&mut self, bitm: usize) -> Option<wgpu::TextureView> {
+        let linear = super::bitmaps::bitmap_info(&self.c, bitm).map_or(false, |i| i.curve == super::bitmaps::CURVE_LINEAR && i.kind == 0);
+        if !linear { return self.texture(bitm); }
+        if let Some(v) = self.linear_cache.get(&bitm) { return v.clone(); }
+        let v = super::albedo::decode_rgba(&self.c, bitm).map(|img| {
+            let bgra: Vec<u8> = img.px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+            hms_render::upload_texture_bgra_gamma_enc(&self.device, &self.queue, &bgra, img.w, img.h).0
+        }).or_else(|| self.texture(bitm));
+        self.linear_cache.insert(bitm, v.clone());
+        v
+    }
     /// The BSP surface colour of a render method: the engine's composed albedo
     /// (`albedo.rs::composite` = base x detail layers x DETAIL_MULTIPLIER, the option's law)
     /// when the material names a detail layer, else the plain `base_map` upload. Cached per
@@ -588,7 +607,7 @@ impl TexCtx {
     pub(super) fn albedo(&mut self, render_tag: usize) -> Option<wgpu::TextureView> {
         if let Some(v) = self.albedo_cache.get(&render_tag) { return v.clone(); }
         let m = self.material(render_tag).clone();
-        let plain = |me: &mut Self| m.base.and_then(|b| me.texture(b));
+        let plain = |me: &mut Self| m.base.and_then(|b| me.color_texture(b));
         if self.noalbedo || !super::albedo::needs_composite(&m) {
             let v = plain(self);
             if v.is_some() { self.alb_plain += 1; }
@@ -714,9 +733,9 @@ fn upload_object_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Qu
     let sh = m.shading();
     // the engine samplers this lane reads: detail_map (albedo), self_illum_map, the
     // specular_mask texture (specular_mask option 3) and the authored environment cube
-    let detail = m.param("detail_map").and_then(|b| tc.texture(b));
+    let detail = m.param("detail_map").and_then(|b| tc.color_texture(b));
     let detail_xf = if detail.is_some() { m.xform("detail_map") } else { [0.0; 4] };
-    let si_tex = m.param("self_illum_map").and_then(|b| tc.texture(b));
+    let si_tex = m.param("self_illum_map").and_then(|b| tc.color_texture(b));
     let spec_tex = m.spec_mask_texture().and_then(|b| tc.texture(b));
     let bump = m.param("bump_map").and_then(|b| tc.texture(b));
     let base_xf = m.xform("base_map");
@@ -730,7 +749,10 @@ fn upload_object_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Qu
     let fine = [sh.diffuse_coefficient.max(0.0), smode, sh.albedo_color[3], sh.env_mode as f32];
     let mat_spec2 = [sh.specular_coefficient, sh.analytical_specular, sh.area_specular, sh.env_specular];
     let env_ctl = [sh.env_tint[0], sh.env_tint[1], sh.env_tint[2], sh.env_roughness_scale];
-    let xbump = [sh.albedo_color[0], sh.albedo_color[1], sh.albedo_color[2], 0.0];
+    let mt = m.spec_mask_tile();
+    let clear = m.alpha_blended() && &m.class == b"rmsh";
+    let (cube, decode) = tc.environment(&m, sh.env_mode, mats.first().map_or(Vec3::ZERO, |m| m.w_axis.truncate()), None);
+    let xbump = [sh.albedo_color[0], sh.albedo_color[1], sh.albedo_color[2], mt[0]];
     let matmodel = 100.0 + sh.model as f32;
     // per-instance probe lanes (objlight.rs `H3ObjProbe::lanes`)
     let mut colors: Vec<[f32; 4]> = Vec::with_capacity(mats.len());
@@ -744,7 +766,7 @@ fn upload_object_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Qu
     let mut gm = mr.upload_mesh(device, queue, verts, idx, mats, Some(&colors), tex, si_tex.as_ref(),
         detail.as_ref(), bump.as_ref(), None, [0.0, 0.0], tile, detail_xf, 0.0, 0.0, [0.0, -1.0], mat_spec2,
         sh.lobes, fine, m.xform("bump_map"), env_ctl, None, true, matmodel, si_ctl, None,
-        spec_tex.as_ref(), [0.0; 4], [1.0, 1.0, 0.0, 0.0], None, None, xbump, [if bump.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], None);
+        spec_tex.as_ref(), [0.0; 4], [1.0, 1.0, 0.0, 0.0], None, None, xbump, [if bump.is_some() { 1.0 } else { 0.0 }, if clear { 1.0 } else { 0.0 }, decode, mt[1]], cube.as_ref());
     gm.set_spec_tints(queue, [sh.specular_tint[0], sh.specular_tint[1], sh.specular_tint[2], sh.roughness],
         [sh.fresnel_color[0], sh.fresnel_color[1], sh.fresnel_color[2], sh.albedo_blend]);
     gm.set_instance_probes(queue, &pr);
@@ -758,13 +780,13 @@ fn lightmap_inputs(a: &[wgpu::TextureView; 4]) -> hms_render::LightmapInputs {
 
 enum BspPart { Drawn(GpuMesh), Cut }
 
-/// One opaque / alpha-tested BSP part through the structure shader (mesh.rs `h3_bsp_shade`, which
+/// One opaque / alpha-tested / alpha-blended BSP part through the structure shader (mesh.rs `h3_bsp_shade`, which
 /// documents every lane): the albedo option's layers, bump maps, specular + environment and self
 /// illumination of the render method, lit by the lightmap `atlas` per pixel (None = the vertex
 /// light). None = the material has no surface colour this lane can bind (the caller draws it flat).
 #[allow(clippy::too_many_arguments)]
 fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, tc: &mut TexCtx, rt: usize,
-    verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], atlas: Option<&[wgpu::TextureView; 4]>) -> Option<BspPart> {
+    verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], atlas: Option<&[wgpu::TextureView; 4]>, place: (Vec3, Option<(usize, usize)>)) -> Option<BspPart> {
     let m = tc.material(rt).clone();
     let sh = m.shading();
     let sane = |c: [f32; 4]| if c[..3].iter().all(|v| v.is_finite() && (0.0..=8.0).contains(v)) { c } else { [1.0; 4] };
@@ -773,12 +795,14 @@ fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue
     let base = match tc.constant_color(rt) {
         ConstColor::Cut => return Some(BspPart::Cut),
         ConstColor::Color(v) => { opt = 0; tint = [1.0; 4]; v }
-        ConstColor::NotConstant => tc.texture(m.base?)?,
+        ConstColor::NotConstant => tc.color_texture(m.base?)?,
     };
     let mut bits = 0u32;
     let mut layer = |tc: &mut TexCtx, bit: u32, names: &[&str]| -> (Option<wgpu::TextureView>, [f32; 4]) {
+        // masks and bump maps are data, not colour
+        let color = names[0].starts_with("detail_map");
         for n in names {
-            if let Some(v) = m.param(n).and_then(|b| tc.texture(b)) { bits |= bit; return (Some(v), m.xform(n)); }
+            if let Some(v) = m.param(n).and_then(|b| if color { tc.color_texture(b) } else { tc.texture(b) }) { bits |= bit; return (Some(v), m.xform(n)); }
         }
         (None, [1.0, 1.0, 0.0, 0.0])
     };
@@ -787,6 +811,9 @@ fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue
     let (d3, d3x) = layer(tc, 4, match opt { 6 => &["detail_map_overlay"], 8 => &["color_mask_map"], _ => &["detail_map3"] });
     let (bump, bumpx) = layer(tc, 8, &["bump_map"]);
     let (bdet, bdetx) = layer(tc, 16, &["bump_detail_map"]);
+    if m.alpha_blended() { bits |= 32; }
+    let (cube, decode) = tc.environment(&m, sh.env_mode, place.0, place.1);
+    let mt = m.spec_mask_tile();
     let bxf = m.xform("base_map");
     let nz = |v: f32| if v.abs() > 1e-6 { v } else { 1.0 };
     // color_mask divides each tint by neutral_gray
@@ -802,7 +829,7 @@ fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue
     let si_int = m.float("self_illum_intensity").map_or(1.0, |v| v[0]);
     let col = |n: &str| { let c = m.float(n).unwrap_or([1.0; 4]); [c[0] * si_int, c[1] * si_int, c[2] * si_int] };
     let mut si = m.self_illum_opt();
-    let si_tex = m.param("self_illum_map").and_then(|b| tc.texture(b));
+    let si_tex = m.param("self_illum_map").and_then(|b| tc.color_texture(b));
     if matches!(si, 3 | 6) || (si != 4 && si_tex.is_none()) || (si == 2 && opt == 8) { si = 0; }
     let sic = if si == 2 {
         let (b, c) = (col("channel_b"), col("channel_c"));
@@ -820,7 +847,7 @@ fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue
         bumpx, [sh.diffuse_coefficient.max(0.0), smode, tint[3], sh.env_mode as f32], d2x,
         [sh.env_tint[0], sh.env_tint[1], sh.env_tint[2], sh.env_roughness_scale],
         atlas.map(lightmap_inputs), false, 50.0 + opt as f32, [si as f32, sic[0], sic[1], sic[2]], at.as_ref(),
-        spec_tex.as_ref(), atx, d3x, d3.as_ref(), bdet.as_ref(), [tint[0], tint[1], tint[2], 0.0], [bits as f32, sh.lobes[3], 0.0, 0.0], None);
+        spec_tex.as_ref(), atx, d3x, d3.as_ref(), bdet.as_ref(), [tint[0], tint[1], tint[2], mt[0]], [bits as f32, sh.lobes[3], decode, mt[1]], cube.as_ref());
     let h = |a: f32, b: f32| half::f16::from_f32(a).to_bits() as u32 | (half::f16::from_f32(b).to_bits() as u32) << 16;
     let coef = m.float("bump_detail_coefficient").map_or(1.0, |v| v[0]);
     gm.set_h3_bsp_lanes(queue, [sh.specular_tint[0], sh.specular_tint[1], sh.specular_tint[2], sh.roughness],
@@ -843,6 +870,10 @@ struct TerrainLayers {
     bump_xf: [[f32; 4]; 4],
     dbump: [Option<wgpu::TextureView>; 4],
     dbump_xf: [[f32; 4]; 4],
+    tint: f32,
+    lit: hms_render::H3Terrain,
+    /// The environment option (0 none, 1 the material's own cube, 2 the room's).
+    env: u8,
 }
 
 impl TexCtx {
@@ -852,16 +883,29 @@ impl TexCtx {
         if self.notex || self.noterrain { return None; }
         let m = self.material(render_tag).clone();
         if &m.class != b"rmtr" { return None; }
+        let opt = |i: usize| m.template_opts.get(i).map_or(0, |v| *v as u8);
         let blend = m.param("blend_map").and_then(|b| self.texture(b))?;
         let mut t = TerrainLayers { blend, blend_xf: m.xform("blend_map"), base: [None, None, None, None], base_xf: [[1.0, 1.0, 0.0, 0.0]; 4], detail: [None, None, None, None], detail_xf: [[1.0, 1.0, 0.0, 0.0]; 4],
-            bump: [None, None, None, None], bump_xf: [[1.0, 1.0, 0.0, 0.0]; 4], dbump: [None, None, None, None], dbump_xf: [[1.0, 1.0, 0.0, 0.0]; 4] };
+            bump: [None, None, None, None], bump_xf: [[1.0, 1.0, 0.0, 0.0]; 4], dbump: [None, None, None, None], dbump_xf: [[1.0, 1.0, 0.0, 0.0]; 4],
+            tint: m.float("global_albedo_tint").map_or(1.0, |v| v[0]), lit: Default::default(), env: opt(1) };
         let mut any = false;
+        t.lit.ctl = [1.0, 0.0, m.float("env_roughness_scale").map_or(1.0, |v| v[0]), 0.0];
+        t.lit.env_tint = m.float("env_tint_color").unwrap_or([1.0; 4]);
         for l in 0..4 {
+            // the layer's material: 0 diffuse, 1 / 4 with specular, 2 off; the fourth layer's 0 off, 1 diffuse, 2 with specular
+            let (off, specular) = match (l, opt(2 + l)) { (3, o) => (o == 0, o == 2), (_, o) => (o == 2, matches!(o, 1 | 4)) };
+            if off { continue; }
+            let f = |n: &str, d: f32| m.float(&format!("{n}_m_{l}")).map_or(d, |v| v[0]);
+            let c = m.float(&format!("specular_tint_m_{l}")).unwrap_or([1.0; 4]);
+            t.lit.layer[l] = [
+                [f("diffuse_coefficient", 1.0), f("specular_coefficient", 0.0), f("specular_power", 10.0), f("fresnel_curve_steepness", 5.0)],
+                [c[0], c[1], c[2], specular as u8 as f32],
+                [f("area_specular_contribution", 0.0), f("analytical_specular_contribution", 0.0), f("environment_specular_contribution", 0.0), f("albedo_specular_tint_blend", 0.0)]];
             let bn = format!("base_map_m_{l}");
             let dn = format!("detail_map_m_{l}");
-            t.base[l] = m.param(&bn).and_then(|b| self.texture(b));
+            t.base[l] = m.param(&bn).and_then(|b| self.color_texture(b));
             t.base_xf[l] = m.xform(&bn);
-            t.detail[l] = m.param(&dn).and_then(|b| self.texture(b));
+            t.detail[l] = m.param(&dn).and_then(|b| self.color_texture(b));
             t.detail_xf[l] = m.xform(&dn);
             let (un, vn) = (format!("bump_map_m_{l}"), format!("detail_bump_m_{l}"));
             t.bump[l] = m.param(&un).and_then(|b| self.texture(b));
@@ -874,73 +918,149 @@ impl TexCtx {
     }
 }
 
-/// A water (`rmw`) part through the renderer's water pass. Body colour / murkiness / fresnel /
-/// diffuse / extinction from the material's rmt2-named constants (`water_color_pure`,
-/// `watercolor_coefficient`, `water_murkiness`, `fresnel_coefficient`, `water_diffuse`,
-/// `refraction_extinct_distance`, `sunspot_cut`, `shadow_intensity_mark`), the body colour of a
-/// texture-coloured water (riverworld: `watercolor_texture` x coefficient) from the colour map's
-/// mean texel - the water is drawn PURE-COLOUR (`cat.x = 0`): this renderer's texture-colour +
-/// refraction path renders magenta (the H2A lesson), so the map is folded into the constant.
-/// Reflection / refraction follow the template's category options; the authored cube, foam and
-/// wave arrays are not bound (the renderer's captured sky dome / procedural waves stand in).
-/// Instanced water is baked to world space (the water pass takes no instance matrix). #h3-water
-fn upload_water_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, tc: &mut TexCtx, render_tag: usize, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], log: &mut dyn FnMut(String)) -> Option<GpuMesh> {
+/// A water (`rmw`) part through the renderer's Halo 3 water branch (mesh.rs `h3_water`): the authored wave
+/// frames, colour, shape, cube and foam maps with their own animations, the lightmap, and the per-index water
+/// stream (depth, body uv, wave influence) in the vertex colour. #h3-water
+#[allow(clippy::too_many_arguments)]
+fn upload_water_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, tc: &mut TexCtx, render_tag: usize, verts: &[MeshVertex], idx: &[u32],
+    stream: &[[f32; 4]], mats: &[Mat4], atlas: Option<&[wgpu::TextureView; 4]>, log: &mut dyn FnMut(String)) -> Option<GpuMesh> {
     let m = tc.material(render_tag).clone();
-    let f = |name: &str| m.floats.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
-    let mut wp = hms_render::WaterParams::default();
-    let coef = f("watercolor_coefficient").map(|v| v[0]).unwrap_or(1.0);
-    // the body colour: the pure constant, else the colour map's mean texel x coefficient
-    let mut body = f("water_color_pure").map(|v| [v[0], v[1], v[2]]);
-    if body.is_none() {
-        if let Some(bt) = m.param("watercolor_texture") {
-            body = mean_texel_linear(&tc.c, bt).map(|c| [c[0] * coef, c[1] * coef, c[2] * coef]);
-        }
-    }
-    let body = body.unwrap_or([0.015, 0.05, 0.08]);
-    wp.deep = [body[0], body[1], body[2], 0.0];
-    wp.p0 = [coef, f("water_murkiness").map(|v| v[0]).unwrap_or(wp.p0[1]), f("fresnel_coefficient").map(|v| v[0]).unwrap_or(wp.p0[2]), wp.p0[3]];
-    if let Some(d) = f("water_diffuse") { wp.diff = [d[0], d[1], d[2], f("sunspot_cut").map(|v| v[0]).unwrap_or(wp.diff[3])]; }
-    if let Some(e) = f("refraction_extinct_distance") { wp.edge[0] = e[0]; }
-    if let Some(sm) = f("shadow_intensity_mark") { wp.foam[2] = sm[0]; }
-    // template categories (materials.rs: waveshape, watercolor, reflection, refraction, ...)
+    let f = |name: &str, d: f32| m.float(name).map_or(d, |v| v[0]);
+    let xf = |name: &str| m.float(name).unwrap_or([1.0, 1.0, 0.0, 0.0]);
     let opt = |i: usize| m.template_opts.get(i).copied().unwrap_or(0) as f32;
-    wp.cat = [0.0, opt(2).min(1.0), opt(3).min(1.0), 0.0];
-    let wverts: Vec<MeshVertex> = if mats.len() == 1 && mats[0] != Mat4::IDENTITY {
-        let mm = mats[0]; let n = glam::Mat3::from_mat4(mm);
-        verts.iter().map(|v| MeshVertex { pos: mm.transform_point3(Vec3::from(v.pos)).into(), normal: (n * Vec3::from(v.normal)).normalize_or_zero().into(), ..*v }).collect()
-    } else { verts.to_vec() };
-    log(format!("h3 water: '{}' body [{:.3} {:.3} {:.3}] murk {:.2} fresnel {:.2} diffuse [{:.3} {:.3} {:.3}] extinct {:.0} cat {:?} ({} verts)",
-        m.name.rsplit('\\').next().unwrap_or(""), body[0], body[1], body[2], wp.p0[1], wp.p0[2], wp.diff[0], wp.diff[1], wp.diff[2], wp.edge[0], wp.cat, wverts.len()));
-    Some(mr.upload_water_mesh(device, queue, &wverts, idx, None, None, &wp, None, None, None, None))
+    let mut wp = hms_render::WaterParams::default();
+    let pure = m.float("water_color_pure").unwrap_or([0.0; 4]);
+    wp.p0 = [f("watercolor_coefficient", 1.0), f("water_murkiness", 1.0), f("fresnel_coefficient", 0.1), 0.0];
+    wp.p1 = [f("reflection_coefficient", 1.0), 1.0, 0.0, 0.0];
+    let diffuse = m.float("water_diffuse").unwrap_or([0.0; 4]);
+    wp.diff = [diffuse[0], diffuse[1], diffuse[2], f("sunspot_cut", 0.0)];
+    wp.edge = [f("refraction_extinct_distance", 30.0), 1.0, 0.0, 0.0];
+    wp.foam = [1.0, f("foam_pow", 1.0), f("shadow_intensity_mark", 0.5), f("detail_slope_steepness", 0.0)];
+    let (wa, wb) = (xf("wave_displacement_array"), xf("wave_slope_array"));
+    wp.wave = [wa[0], wa[1], wb[0], wb[1]];
+    wp.xform2 = [wa[2], wa[3], wb[2], wb[3]];
+    let pair = |a: &str, b: &str| { let (a, b) = (m.scroll_of(a), m.scroll_of(b)); [a[0], a[1], b[0], b[1]] };
+    wp.scroll = pair("wave_displacement_array", "wave_slope_array");
+    let period = |n: &str| m.anims_of(n).find(|a| a.kind == 0).map_or(0.0, |a| a.period);
+    wp.anim = [period("time_warp"), period("time_warp_aux"), f("time_warp", 0.0), f("time_warp_aux", 0.0)];
+    wp.detail = [f("detail_slope_scale_x", 1.0), f("detail_slope_scale_y", 1.0), f("detail_slope_scale_z", 1.0), 1.0];
+    wp.cat = [opt(1), opt(2), opt(3), 0.0];
+    let waves = if opt(0) == 0.0 { tc.wave_atlas(&m) } else { None };
+    wp.deep = [pure[0], pure[1], pure[2], waves.as_ref().map_or(0.0, |w| w.1)];
+    let cube = m.env_map().and_then(|b| tc.water_cube(b));
+    wp.env = [cube.is_some() as u8 as f32, 0.0, 0.0, 0.0];
+    let (tint, shape) = (tc.water_map(m.param("watercolor_texture")), tc.water_map(m.param("global_shape_texture")));
+    let (foam, foam2) = (tc.water_map(m.param("foam_texture")), tc.water_map(m.param("foam_texture_detail")));
+    let foam_opt = if foam.is_some() && foam2.is_some() { opt(7) } else { 0.0 };
+    wp.h3 = [
+        [1.0, f("foam_height", 1.0), f("bankalpha_infuence_depth", 0.0), f("refraction_depth_dominant_ratio", 0.0)],
+        [f("slope_range_x", 1.0), f("slope_range_y", 1.0), f("wave_height", 0.0), f("wave_height_aux", 0.0)],
+        xf("foam_texture"), xf("foam_texture_detail"), pair("foam_texture", "foam_texture_detail"),
+        [f("wave_visual_damping_distance", 8.0), f("displacement_range_z", 0.0), foam_opt, opt(4)],
+        [opt(6), f("globalshape_infuence_depth", 1.0), atlas.is_some() as u8 as f32, 0.0],
+    ];
+    // one vertex per index: the stream is per index, not per vertex
+    let mm = mats.first().copied().unwrap_or(Mat4::IDENTITY);
+    let nm = glam::Mat3::from_mat4(mm);
+    let wverts: Vec<MeshVertex> = idx.iter().enumerate().filter_map(|(k, i)| {
+        let v = verts.get(*i as usize)?;
+        Some(MeshVertex { pos: mm.transform_point3(Vec3::from(v.pos)).into(), normal: (nm * Vec3::from(v.normal)).normalize_or_zero().into(), color: stream.get(k).copied().unwrap_or([10.0, 0.5, 0.5, 1.0]), ..*v })
+    }).collect();
+    let widx: Vec<u32> = (0..wverts.len() as u32).collect();
+    log(format!("h3 water: '{}' options {:?} murk {:.2} fresnel {:.2} waves {:.0} cube {} light {} foam {} stream {}/{} anim {:?} scroll {:?}",
+        m.name.rsplit('\\').next().unwrap_or(""), m.template_opts, wp.p0[1], wp.p0[2], wp.deep[3], cube.is_some(), atlas.is_some(), foam_opt, stream.len(), idx.len(), wp.anim, wp.scroll));
+    Some(mr.upload_water_mesh(device, queue, &wverts, &widx, tint.as_ref(), waves.as_ref().map(|w| &w.0), &wp, cube.as_ref(), foam.as_ref(), shape.as_ref(), atlas.map(lightmap_inputs), foam2.as_ref()))
 }
 
-/// Mean texel of a BC1 / BC3 colour map, linear (the block colour endpoints' average, sRGB
-/// decoded); None for another format.
-fn mean_texel_linear(c: &H3Cache, bitm: usize) -> Option<[f32; 3]> {
-    let (info, px) = super::bitmaps::bitmap_pixels_avail(c, bitm).ok()?;
-    let (bs, coff) = match info.format { 0x0E => (8usize, 0usize), 0x10 => (16, 8), _ => return None };
-    let w = (info.w as usize + 3) / 4; let h = (info.h as usize + 3) / 4;
-    let n = (w * h).min(px.len() / bs);
-    if n == 0 { return None; }
-    let mut acc = [0f64; 3];
-    for i in 0..n {
-        for k in 0..2 {
-            let o = i * bs + coff + k * 2;
-            let v = u16::from_le_bytes([px[o], px[o + 1]]);
-            let r = ((v >> 11) & 31) as f64 / 31.0; let g = ((v >> 5) & 63) as f64 / 63.0; let b = (v & 31) as f64 / 31.0;
-            acc[0] += r.powf(2.2); acc[1] += g.powf(2.2); acc[2] += b.powf(2.2);
-        }
-    }
-    let d = (2 * n) as f64;
-    Some([(acc[0] / d) as f32, (acc[1] / d) as f32, (acc[2] / d) as f32])
+/// The water stream of one part: `[depth, body u, body v, wave influence]` per index. Buffer slot 7 holds one
+/// 24-byte record per index of the mesh (influence, depth, -, u, v, -), whatever stride its header claims;
+/// the vertex shader reads the same floats. Empty when the mesh has none.
+pub(super) fn water_stream(c: &H3Cache, bsp: &super::geometry::H3Bsp, mesh: usize, start: usize, count: usize) -> Vec<[f32; 4]> {
+    let Some(vb) = bsp.meshes.get(mesh).map(|m| m.vb[7]).filter(|v| *v >= 0) else { return Vec::new() };
+    let Ok((_, raw)) = super::geometry::read_vb_raw(c, bsp, vb as usize) else { return Vec::new() };
+    raw.chunks_exact(24).skip(start).take(count).map(|r| {
+        let v = |k: usize| f32::from_le_bytes([r[k * 4], r[k * 4 + 1], r[k * 4 + 2], r[k * 4 + 3]]);
+        [v(1), v(3), v(4), v(0)]
+    }).collect()
 }
+
+impl TexCtx {
+    /// The environment cube of a material on a surface at `at` (`cluster` = its BSP and cluster, when it is
+    /// one), with the decode it needs (mesh.rs `h3_cube`): 1 its own map, 2 the room's, 0 none.
+    fn environment(&mut self, m: &H3Material, mode: u8, at: Vec3, cluster: Option<(usize, usize)>) -> (Option<wgpu::TextureView>, f32) {
+        let (key, decode) = match mode {
+            0 => return (None, 0.0),
+            1 | 4 if m.env_map().is_some() => ((m.env_map().unwrap(), 0), 1.0),
+            _ => match self.rooms.nearest(at, cluster) { Some(k) => (k, 2.0), None => return (None, 0.0) },
+        };
+        let v = match self.cubes.get(&key) {
+            Some(v) => v.clone(),
+            None => { let v = self.upload_cube(key.0, key.1); self.cubes.insert(key, v.clone()); v }
+        };
+        let decode = if v.is_some() { decode } else { 0.0 };
+        (v, decode)
+    }
+    fn upload_cube(&self, tag: usize, image: usize) -> Option<wgpu::TextureView> {
+        let (i, faces) = super::bitmaps::cube_faces(&self.c, tag, image)?;
+        let srgb = super::bitmaps::is_srgb(i.curve);
+        if let Some(v) = super::bitmaps::wgpu_format(i.format, srgb).and_then(|f| hms_render::upload_cube(&self.device, &self.queue, f, i.w as u32, &faces)) { return Some(v); }
+        // a format the adapter cannot sample: decode it
+        let px: Vec<Vec<u8>> = faces.iter().enumerate().map(|(k, f)| {
+            let l = (k / 6) as u16;
+            let one = super::bitmaps::BitmapInfo { kind: 0, levels: 1, w: (i.w >> l).max(1), h: (i.h >> l).max(1), ..i };
+            super::albedo::decode_rgba_bytes(&one, f).map(|g| g.px.to_vec())
+        }).collect::<Option<_>>()?;
+        hms_render::upload_cube(&self.device, &self.queue, if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm }, i.w as u32, &px)
+    }
+    /// A colour / mask map as the water shader reads it: gamma-encoded rgb (a linear map is encoded here), raw alpha.
+    fn water_map(&mut self, bitm: Option<usize>) -> Option<wgpu::TextureView> {
+        let info = super::bitmaps::bitmap_info(&self.c, bitm?)?;
+        let img = super::albedo::decode_rgba(&self.c, bitm?)?;
+        let px: Vec<u8> = img.px.chunks_exact(4).flat_map(|p| { let e = |v: u8| water_encode(v, info.curve); [e(p[2]), e(p[1]), e(p[0]), p[3]] }).collect();
+        Some(hms_render::upload_texture_bgra(&self.device, &self.queue, &px, img.w, img.h).0)
+    }
+    /// The environment cube: faces grouped by mip level, base level first, stored +X +Y -X -Y +Z -Z (the only
+    /// order whose edges meet, on every map's water cube).
+    fn water_cube(&mut self, bitm: usize) -> Option<wgpu::TextureView> {
+        let (info, px) = super::bitmaps::bitmap_pixels_avail(&self.c, bitm).ok()?;
+        if info.kind != 2 { return None; }
+        let face = super::bitmaps::chain_bytes(info.format, info.w, info.h, 1)?;
+        let one = super::bitmaps::BitmapInfo { kind: 0, ..info };
+        let faces: Vec<(Vec<u8>, u32, u32)> = CUBE_ORDER.into_iter().map(|k| {
+            let img = super::albedo::decode_rgba_bytes(&one, px.get(k * face..(k + 1) * face)?)?;
+            Some((img.px.chunks_exact(4).flat_map(|p| { let e = |v: u8| water_encode(v, info.curve); [e(p[2]), e(p[1]), e(p[0]), p[3]] }).collect(), img.w, img.h))
+        }).collect::<Option<_>>()?;
+        hms_render::build_authored_env_cube(&self.device, &self.queue, &faces).map(|t| t.1)
+    }
+    /// The wave frames stacked into one image: slope in rg (stored signed, 0..1), displacement height in b.
+    fn wave_atlas(&mut self, m: &H3Material) -> Option<(wgpu::TextureView, f32)> {
+        let (si, sp) = super::bitmaps::bitmap_pixels_avail(&self.c, m.param("wave_slope_array")?).ok()?;
+        let (di, dp) = super::bitmaps::bitmap_pixels_avail(&self.c, m.param("wave_displacement_array")?).ok()?;
+        let (w, h, n) = (si.w as usize, si.h as usize, si.depth as usize);
+        if n == 0 || (si.format, di.format) != (0x16, 0x0B) || (di.w, di.h, di.depth) != (si.w, si.h, si.depth) { return None; }
+        let (sc, dc) = (sp.len() / n, dp.len() / n); // each frame keeps its own mip chain
+        let mut px = Vec::with_capacity(w * h * n * 4);
+        for s in 0..n { for t in 0..w * h {
+            let (a, b) = (sp.get(s * sc + t * 2..s * sc + t * 2 + 2)?, dp.get(s * dc + t * 4..s * dc + t * 4 + 4)?);
+            let q = |v: u8| ((v as i8).max(0) as f32 / 127.0 * 255.0 + 0.5) as u8;
+            px.extend_from_slice(&[b[0], q(a[1]), q(a[0]), 255]);
+        } }
+        Some((hms_render::upload_texture_bgra(&self.device, &self.queue, &px, w as u32, (h * n) as u32).0, n as f32))
+    }
+}
+
+/// The stored face of each cube face +X -X +Y -Y +Z -Z.
+pub(super) const CUBE_ORDER: [usize; 6] = [0, 2, 1, 3, 4, 5];
+
+/// One colour byte as gamma 2.2 (the water shader decodes every map that way): a linear map (curve 3) is encoded.
+fn water_encode(v: u8, curve: u8) -> u8 { if curve == super::bitmaps::CURVE_LINEAR { ((v as f32 / 255.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8 } else { v } }
 
 /// One terrain part through the renderer's terrain pass, one upload per placement matrix.
 /// The layer weights come from the blend map at its own transform, normalised over the ACTIVE
-/// (bound) layers; every base decodes as sRGB (2.2) like the mesh path's albedo. The bump and
-/// detail-bump layers bend the normal the lightmap `atlas` is read at; no terrain specular.
+/// (bound) layers; every base decodes as sRGB (2.2) like the mesh path's albedo. The shading is mesh.rs
+/// `t_h3_terrain`; `env` = the material's environment cube and its decode.
 #[allow(clippy::too_many_arguments)]
-fn upload_terrain(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, grey: &wgpu::TextureView, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], t: &TerrainLayers, atlas: Option<&[wgpu::TextureView; 4]>) -> Vec<GpuMesh> {
+fn upload_terrain(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, grey: &wgpu::TextureView, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], t: &TerrainLayers, atlas: Option<&[wgpu::TextureView; 4]>, env: (Option<wgpu::TextureView>, f32)) -> Vec<GpuMesh> {
     fn view<'v>(v: &'v Option<wgpu::TextureView>, grey: &'v wgpu::TextureView) -> &'v wgpu::TextureView { v.as_ref().unwrap_or(grey) }
     let bv = [view(&t.base[0], grey), view(&t.base[1], grey), view(&t.base[2], grey), view(&t.base[3], grey)];
     let dv = [view(&t.detail[0], grey), view(&t.detail[1], grey), view(&t.detail[2], grey), view(&t.detail[3], grey)];
@@ -955,7 +1075,7 @@ fn upload_terrain(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue,
         detail_tile: [tile(&t.detail_xf[0]), tile(&t.detail_xf[1]), tile(&t.detail_xf[2]), tile(&t.detail_xf[3])],
         detail_offset: [off(&t.detail_xf[0]), off(&t.detail_xf[1]), off(&t.detail_xf[2]), off(&t.detail_xf[3])],
         blend_xform: t.blend_xf,
-        global_tint: [1.0, 1.0, 1.0, 0.0],
+        global_tint: [t.tint; 4],
         active: [on(&t.base[0]), on(&t.base[1]), on(&t.base[2]), on(&t.base[3])],
         detail_present: [on(&t.detail[0]), on(&t.detail[1]), on(&t.detail[2]), on(&t.detail[3])],
         bump_tile: std::array::from_fn(|l| tile(&t.bump_xf[l])), bump_offset: std::array::from_fn(|l| off(&t.bump_xf[l])), bump_present: std::array::from_fn(|l| on(&t.bump[l])),
@@ -964,8 +1084,9 @@ fn upload_terrain(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue,
         blend_target: [[0.0; 4]; 4], blend_max: [0.0; 4],
         base_curve: [2.2; 4], detail_curve: [2.2; 4],
         bump_snorm: [1.0; 4], detail_bump_snorm: [1.0; 4],
+        h3: hms_render::H3Terrain { ctl: [t.lit.ctl[0], env.1, t.lit.ctl[2], 0.0], ..t.lit },
     };
-    mats.iter().map(|m| mr.upload_terrain_mesh(device, queue, verts, idx, bv, dv, &t.blend, uv, wv, &params, atlas.map(lightmap_inputs), *m)).collect()
+    mats.iter().map(|m| mr.upload_terrain_mesh(device, queue, verts, idx, bv, dv, &t.blend, uv, wv, &params, atlas.map(lightmap_inputs), env.0.as_ref(), *m)).collect()
 }
 
 /// Per-lane upload batches of one build unit, flushed to `emit` in one go per lane.
@@ -1132,7 +1253,7 @@ pub fn build_meshes(
         struct Decoded { verts: Vec<MeshVertex>, dm: super::geometry::DecodedMesh, mats: Vec<Mat4>, lit: bool,
             /// per-vertex LIGHTMAP uv of a per-pixel-lit use (empty otherwise): the object light
             /// field samples the structure's probe through these. #h3-objlight
-            lm_uv: Vec<[f32; 2]> }
+            lm_uv: Vec<[f32; 2]>, mesh: usize }
         let mut decoded: Vec<Decoded> = Vec::new();
         let mut lm_fail = 0usize;
         for u in &uses {
@@ -1165,7 +1286,7 @@ pub fn build_meshes(
                 let m = u.mats[0]; let n = glam::Mat3::from_mat4(m);
                 (verts.into_iter().map(|v| MeshVertex { pos: m.transform_point3(glam::Vec3::from(v.pos)).into(), normal: (n * glam::Vec3::from(v.normal)).normalize_or_zero().into(), ..v }).collect(), vec![Mat4::IDENTITY])
             } else { (verts, u.mats.clone()) };
-            decoded.push(Decoded { verts, dm, mats, lit, lm_uv });
+            decoded.push(Decoded { verts, dm, mats, lit, lm_uv, mesh: u.mesh });
         }
         if lm_fail > 5 { log(format!("h3: {lm_fail} uses failed to bake (flat)")); }
         let mean_bake = if bake_n > 0 { [(bake_sum[0] / bake_n as f64) as f32, (bake_sum[1] / bake_n as f64) as f32, (bake_sum[2] / bake_n as f64) as f32] } else { [1.0; 3] };
@@ -1187,7 +1308,7 @@ pub fn build_meshes(
         });
         let mut lanes = LaneBatches::default();
         for dec in decoded {
-            let Decoded { mut verts, dm, mats, lit, lm_uv } = dec;
+            let Decoded { mut verts, dm, mats, lit, lm_uv, mesh } = dec;
             // per-pixel lit: the vertices carry the lightmap uv
             let atlas = atlas.as_ref().filter(|_| lit && !lm_uv.is_empty() && lm_uv.len() == verts.len());
             if atlas.is_some() { for (v, uv) in verts.iter_mut().zip(&lm_uv) { v.uv2 = *uv; } }
@@ -1211,7 +1332,7 @@ pub fn build_meshes(
             // the editor's BSP soup: every drawn triangle of every placement, world space
             if let Some(ed) = editor.as_deref_mut() {
                 for m in &mats {
-                    for tri in dm.indices.chunks_exact(3) {
+                    for tri in dm.parts.iter().filter_map(|p| dm.indices.get(p.index_start as usize..(p.index_start + p.index_count) as usize)).flat_map(|r| r.chunks_exact(3)) {
                         let (Some(a), Some(b), Some(cc)) = (verts.get(tri[0] as usize), verts.get(tri[1] as usize), verts.get(tri[2] as usize)) else { continue };
                         ed.soup.add_tri_owned(m.transform_point3(Vec3::from(a.pos)), m.transform_point3(Vec3::from(b.pos)), m.transform_point3(Vec3::from(cc.pos)), (0, 0, -1), u32::MAX);
                     }
@@ -1228,6 +1349,9 @@ pub fn build_meshes(
                 if wmn.is_finite() && wmx.is_finite() { mesh_boxes.push((wmn, wmx)); }
             }
             st.meshes += 1;
+            // where the surface is, for its environment cube
+            let place = (mats.first().copied().unwrap_or(Mat4::IDENTITY).transform_point3((mn + mx) * 0.5),
+                bsp.clusters.iter().position(|m| *m as usize == mesh).map(|k| (sbsp, bsp.cluster_ids[k])));
             // draw each part with its own diffuse texture (one part = one material = one draw).
             for part in &dm.parts {
                 let s = part.index_start as usize;
@@ -1243,7 +1367,7 @@ pub fn build_meshes(
                 }
                 // rmw water: the water pass (transparent, sky reflection, refraction) #h3-water
                 if let Some(rt) = render_tag.filter(|_| usize::try_from(part.material).ok().and_then(|mi| bsp.materials.get(mi)).map_or(false, |bm| &bm.class == b"rmw ")) {
-                    if let Some(gm) = upload_water_part(mr, device, queue, &mut tc, rt, &verts, idx, &mats, log) {
+                    if let Some(gm) = upload_water_part(mr, device, queue, &mut tc, rt, &verts, idx, &water_stream(c, &bsp, mesh, s, idx.len()), &mats, atlas, log) {
                         st.draws += 1;
                         st.tris += idx.len() / 3 * mats.len();
                         st.water_parts += 1;
@@ -1252,19 +1376,22 @@ pub fn build_meshes(
                     }
                 }
                 // rmtr terrain: the blend-map weighted layers through the terrain pass
-                if let Some(t) = render_tag.and_then(|rt| tc.terrain_layers(rt)) {
+                if let Some((rt, t)) = render_tag.and_then(|rt| Some((rt, tc.terrain_layers(rt)?))) {
                     st.draws += 1;
                     st.tris += idx.len() / 3 * mats.len();
                     st.tex_ok += 1;
                     st.terrain_parts += 1;
-                    for gm in upload_terrain(mr, device, queue, &tc.grey, &verts, idx, &mats, &t, atlas) { lanes.push(Lane::Terrain, gm); }
+                    let m = tc.material(rt).clone();
+                    let env = tc.environment(&m, t.env, place.0, place.1);
+                    for gm in upload_terrain(mr, device, queue, &tc.grey, &verts, idx, &mats, &t, atlas, env) { lanes.push(Lane::Terrain, gm); }
                     continue;
                 }
-                // opaque / cutout surfaces: the engine's own per-pixel shader
+                // opaque / cutout / alpha-blended surfaces: the engine's own per-pixel shader
                 if let Some(rt) = render_tag.filter(|_| !tc.notex && !tc.noalbedo) {
                     let lane = tc.lane_for(Some(rt), true);
-                    if matches!(lane, Lane::Opaque | Lane::AlphaTest) {
-                        if let Some(gm) = upload_bsp_part(mr, device, queue, &mut tc, rt, &verts, idx, &mats, atlas) {
+                    let clear = lane == Lane::Blend && { let m = tc.material(rt); m.alpha_blended() && &m.class == b"rmsh" };
+                    if clear || matches!(lane, Lane::Opaque | Lane::AlphaTest) {
+                        if let Some(gm) = upload_bsp_part(mr, device, queue, &mut tc, rt, &verts, idx, &mats, atlas, place) {
                             match gm {
                                 BspPart::Cut => {}
                                 BspPart::Drawn(gm) => {
@@ -1426,7 +1553,7 @@ fn build_sky(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &MeshR
                 let si_param = m.param("self_illum_map");
                 // a dome's `base` can be its self-illum map (the first diffuse-like sampler)
                 let constant = m.albedo_opt() == 2 && (vcols.is_some() || si_param.is_some());
-                let tex = match (m.base.filter(|_| !constant).and_then(|b| tc.texture(b)), constant) {
+                let tex = match (m.base.filter(|_| !constant).and_then(|b| tc.color_texture(b)), constant) {
                     (Some(t), _) => t,
                     (None, true) => tc.white.clone(),
                     (None, false) => { skipped += 1; continue }
@@ -1440,19 +1567,20 @@ fn build_sky(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &MeshR
                     H3Blend::Opaque => if m.alpha_test() { 4 } else { 0 },
                 };
                 // the template's albedo option (the sky shader's switch: 0 default = base x
-                // detail x DM, 1 detail_blend, 2 constant_color, 5 three_detail_blend, 7
-                // two_detail); the detail layers are the same-named samplers
-                let opt = match m.albedo_opt() { o @ (1 | 2 | 5 | 7) => o as f32, _ => 0.0 };
-                let detail = m.param("detail_map").and_then(|b| tc.texture(b));
-                let detail2 = m.param("detail_map2").and_then(|b| tc.texture(b));
-                let detail3 = m.param("detail_map3").and_then(|b| tc.texture(b));
+                // detail x DM, 1 detail_blend, 2 constant_color, 5 three_detail_blend, 6
+                // detail_blend_overlay, 7 two_detail, 9 two_detail_black_point); the detail layers are the same-named samplers
+                let opt = match m.albedo_opt() { o @ (1 | 2 | 5 | 6 | 7 | 9) => o as f32, _ => 0.0 };
+                let third = if opt == 6.0 { "detail_map_overlay" } else { "detail_map3" };
+                let detail = m.param("detail_map").and_then(|b| tc.color_texture(b));
+                let detail2 = m.param("detail_map2").and_then(|b| tc.color_texture(b));
+                let detail3 = m.param(third).and_then(|b| tc.color_texture(b));
                 // self illumination: the template's `self_illum_map` sampler through the lane's
                 // simple mode, x the authored colour x intensity
                 let sic = m.float("self_illum_color").unwrap_or([1.0; 4]);
                 let sii = m.float("self_illum_intensity").map_or(1.0, |v| v[0]);
-                let si = m.param("self_illum_map").and_then(|b| tc.texture(b));
+                let si = m.param("self_illum_map").and_then(|b| tc.color_texture(b));
                 let si_mode = if si.is_some() { 1.0 } else { 0.0 };
-                let si_detail = m.param("self_illum_detail_map").and_then(|b| tc.texture(b));
+                let si_detail = m.param("self_illum_detail_map").and_then(|b| tc.color_texture(b));
                 let gain = if si.is_some() { [sic[0] * sii, sic[1] * sii, sic[2] * sii, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
                 // THE AUTHORED LAYER UV XFORMS. These were all pinned to (1,1,0,0), so a cloud
                 // sheet authored at 8x8 drew one stretched tile; the sky pass takes one xform per
@@ -1484,7 +1612,7 @@ fn build_sky(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &MeshR
                     [0.0; 4] /* scroll_b: si / si_detail rates (the sky materials animate no self-illum layer) */,
                     None, None,
                     [r[2][0], r[2][1], r[3][0], r[3][1]] /* scroll_c: detail2 / detail3 rates */,
-                    xf("detail_map3") /* -> detail3_xf */, detail3.as_ref(), None, [0.0; 4],
+                    xf(third) /* -> detail3_xf */, detail3.as_ref(), None, [0.0; 4],
                     [opt, si_mode, blend as f32, st.sky_fog.lane(c, m.fog)], None);
                 gm.set_blend_mode(blend);
                 gm.set_centroid([-(out.len() as f32), 0.0, 0.0]);
@@ -1636,4 +1764,41 @@ fn draw_object_groups(c: &H3Cache, groups: &[(usize, Vec<Mat4>)], mr: &MeshRende
     }
     lanes.flush(st, emit);
     (placed, skipped, models)
+}
+
+#[cfg(test)]
+mod water_tests {
+    use super::*;
+    /// The water stream lines up with the index list on every multiplayer map that has water: one record per
+    /// index, depth never negative, a body uv inside the authored map, and the same record for the same vertex.
+    #[test]
+    fn water_stream_is_one_record_per_index() {
+        let Some(dir) = super::super::cache::maps_dir() else { return };
+        for map in ["riverworld", "zanzibar", "deadlock", "docks"] {
+            let Some(c) = Some(dir.join(format!("{map}.map"))).filter(|p| p.is_file()).and_then(|p| H3Cache::open(&p).ok()) else { continue };
+            let (mut n, mut agree, mut shared, mut deep, mut missing) = (0, 0, 0, 0, 0);
+            for t in c.find_tags(b"sbsp") {
+                let b = load_bsp(&c, t).unwrap();
+                for mi in 0..b.meshes.len() {
+                    let Ok(Some(d)) = decode_mesh_with_bounds(&c, &b, mi, None) else { continue };
+                    for p in d.parts.iter().filter(|p| usize::try_from(p.material).ok().and_then(|i| b.materials.get(i)).map_or(false, |m| &m.class == b"rmw ")) {
+                        let (s, k) = (p.index_start as usize, p.index_count as usize);
+                        let w = water_stream(&c, &b, mi, s, k);
+                        if w.is_empty() { missing += k; continue; }
+                        assert_eq!(w.len(), k, "{map} mesh {mi}");
+                        let mut first: HashMap<u32, [f32; 4]> = HashMap::new();
+                        for (i, r) in d.indices[s..s + k].iter().zip(&w) {
+                            assert!(r.iter().all(|v| v.is_finite()) && r[0] >= -0.01, "{map} mesh {mi}: {r:?}");
+                            deep += (r[0] > 0.05) as usize;
+                            n += 1;
+                            if let Some(f) = first.get(i) { shared += 1; agree += (0..4).all(|q| (f[q] - r[q]).abs() < 1e-3) as usize; } else { first.insert(*i, *r); }
+                        }
+                    }
+                }
+            }
+            eprintln!("{map}: {n} records ({missing} indices without), {deep} with depth, {agree}/{shared} shared vertices agree");
+            // docks fades by painted alpha and stores no depths
+            assert!(n > 100 && (map == "docks" || deep * 4 > n) && agree * 100 >= shared * 99, "{map}: {n} records, {deep} deep, {agree}/{shared}");
+        }
+    }
 }

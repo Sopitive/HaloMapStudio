@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.2 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.3 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -290,6 +290,7 @@ captures are complete either way.</p>
 <tr><td><code>hardfloor on|off|get</code> (<code>mapbounds</code>, <code>worldbounds</code>, <code>bounds</code>)</td><td>View ▸ <em>Hard floor (world bounds)</em> (default off)</td><td>Draw the map's world box (magenta): the physics broadphase built from every structure BSP's bounds plus 64 units — the invisible wall nothing can pass — with its floor gridded at the lowest height. <code>get</code> reports the box, the floor height and the source, and lists every structure BSP with its world and physics bounds.</td></tr>
 <tr><td><code>playablebounds on|off|get</code> (<code>playable</code>, <code>bspbounds</code>)</td><td>View ▸ <em>Playable BSP bounds</em> (default off)</td><td>Draw each playable structure BSP's own world-bounds box (violet) and floor. <code>get</code> reports the count and the lowest floor.</td></tr>
 <tr><td><code>triggers on|off|get</code> (<code>trigger</code>, <code>triggervolumes</code>)</td><td>View ▸ <em>Trigger volumes</em> (default off)</td><td>Draw the scenario's trigger volumes as wireframe boxes (red = kill, green = safe, amber = plain). Reports the volume count.</td></tr>
+<tr><td><code>soundfx on|off|get</code> (<code>sound_effects</code>)</td><td>View ▸ <em>Show sounds and effects</em> (default on)</td><td>Halo 3, in the editor: draw the placed sound and effect objects. Off also takes them out of clicking and box select; they are still saved.</td></tr>
 <tr><td><code>outlines on|off|get</code> (<code>outline</code>, <code>physoutlines</code>, <code>physics_outlines</code>, <code>blockers</code>)</td><td>View ▸ <em>Show hidden-block physics hulls</em> (default on)</td><td>Draw the physics hull (orange volume plus outline) of every hidden block the variant placed — the invisible walls a shipped variant seals the map with. On by default so the blocks can be found and edited; <code>off</code> gives the game's look. Only variant/user-placed pieces ever get a hull. Reports the hull triangle count.</td></tr>
 <tr><td><code>collision on|off|get</code> (<code>coll</code>, <code>collisionhull</code>)</td><td>View ▸ Overlays ▸ <em>Collision (selected)</em> (default off)</td><td>Overlay the SELECTED object's collision model (<code>coll</code>) as a cyan wireframe hull. Works on Reach, Halo 4 and Halo 2 Anniversary. Reports the state, how many hull edges the selection contributes (0 = the object ships no collision model), and <em>selection geometry: N pick entr(ies), M attachment(s)</em> &mdash; M &gt; 0 means the selected object's turret or other child object is inside its selection box and outline.</td></tr>
 <tr><td><code>physics on|off|get</code> (<code>phmo</code>, <code>physicshull</code>)</td><td>View ▸ Overlays ▸ <em>Physics (selected)</em> (default off)</td><td>The same for the physics model (<code>phmo</code> rigid-body shapes: boxes, capsules, spheres, convex polyhedra, lists), drawn orange.</td></tr>
@@ -474,7 +475,7 @@ screenshot forge_ground.png 1280x720</code></pre>
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.9.2 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.3 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

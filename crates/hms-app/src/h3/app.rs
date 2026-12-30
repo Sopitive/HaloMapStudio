@@ -314,6 +314,8 @@ impl App {
         self.mvar_colors.insert(datum, (om.team, 0xFF));
         self.mvar_meta.insert(datum, om);
         self.h3_edit.placed_rows.insert(datum, i);
+        // a piece placed while its kind is hidden would be invisible
+        if self.sound_fx_hidden(h3_tag(it.tag)) { self.set_show_sound_fx(true); }
         if let Some(s) = self.objscene_mut() { s.invalidate(); }
         Ok((datum, row_name))
     }
@@ -796,7 +798,7 @@ impl App {
     /// This frame's effect particles for the viewport. #h3-effects
     pub(crate) fn h3_draw_effects(&mut self, t: f32) {
         let Some(c) = self.h3_scene.as_ref().map(|s| s.cache().clone()) else { return };
-        let sites: Vec<_> = self.last_objects.iter().filter_map(super::effects::Site::of).collect();
+        let sites: Vec<_> = self.last_objects.iter().filter(|o| !self.sound_fx_hidden(o.primary_tag)).filter_map(super::effects::Site::of).collect();
         let view = super::effects::View::of(&self.camera);
         let m = self.h3_edit.effects.build(&c, &sites, view, t, self.renderer.mesh_renderer(), &self.render_state.device, &self.render_state.queue);
         self.renderer.set_particle_meshes(m);

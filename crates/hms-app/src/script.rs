@@ -288,6 +288,9 @@ pub enum EditorCommand {
     /// `mapspawns on|off`: show/hide the scenario's built-in spawn markers
     /// (View > "Show map spawn points"); `mapspawns get` (None) reports. Variant spawns are unaffected.
     MapSpawns(Option<bool>),
+    /// `soundfx on|off`: show/hide placed sound and effect scenery on Halo 3 (View > "Show sounds and
+    /// effects", default on); `soundfx get` (None) reports.
+    SoundEffects(Option<bool>),
     /// `outlines on|off`: show/hide the forge-placed hidden blocks' physics hulls
     /// (View > "Show hidden-block physics hulls", default on); `outlines get` (None) reports.
     PhysicsOutlines(Option<bool>),
@@ -851,6 +854,7 @@ pub fn parse_line(line: &str) -> Result<Option<EditorCommand>, String> {
         "mapspawns" | "map_spawns" | "scnrspawns" | "mapspawn" => {
             EditorCommand::MapSpawns(parse_onoff_get(t.get(1).copied(), "mapspawns")?)
         }
+        "soundfx" | "sound_effects" => EditorCommand::SoundEffects(parse_onoff_get(t.get(1).copied(), "soundfx")?),
         "outlines" | "outline" | "physoutlines" | "physics_outlines" | "blockers" => {
             EditorCommand::PhysicsOutlines(parse_onoff_get(t.get(1).copied(), "outlines")?)
         }
@@ -1305,6 +1309,8 @@ mod obj_flag_grammar {
         assert!(matches!(parse_line("wirexray off"), Ok(Some(EditorCommand::WireXray(Some(false))))));
         assert!(matches!(parse_line("wirexray"), Ok(Some(EditorCommand::WireXray(None)))));
         assert!(matches!(parse_line("wirethrough get"), Ok(Some(EditorCommand::WireXray(None)))));
+        assert!(matches!(parse_line("soundfx off"), Ok(Some(EditorCommand::SoundEffects(Some(false))))));
+        assert!(matches!(parse_line("soundfx get"), Ok(Some(EditorCommand::SoundEffects(None)))));
         assert!(matches!(parse_line("outlines on"), Ok(Some(EditorCommand::PhysicsOutlines(Some(true))))));
         assert!(matches!(parse_line("outlines off"), Ok(Some(EditorCommand::PhysicsOutlines(Some(false))))));
         assert!(matches!(parse_line("outlines get"), Ok(Some(EditorCommand::PhysicsOutlines(None)))));

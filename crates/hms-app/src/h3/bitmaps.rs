@@ -34,9 +34,14 @@ pub struct BitmapInfo {
     pub curve: u8,
 }
 
-pub fn bitmap_info(c: &H3Cache, tag: usize) -> Option<BitmapInfo> {
+pub fn bitmap_info(c: &H3Cache, tag: usize) -> Option<BitmapInfo> { image_info(c, tag, 0) }
+
+/// The element of image `k` of a bitmap group.
+pub fn image_info(c: &H3Cache, tag: usize, k: usize) -> Option<BitmapInfo> {
     let m = c.tag_meta(tag)?;
-    let (_, o) = c.block(m + OFF_BITM_BITMAPS)?;
+    let (n, o) = c.block(m + OFF_BITM_BITMAPS)?;
+    if k >= n { return None; }
+    let o = o + k * BITMAP_ELEM;
     let d = c.data();
     Some(BitmapInfo {
         w: d.u16_at(o + 4),
@@ -70,6 +75,9 @@ pub fn format_desc(format: u16) -> Option<(i32, &'static str)> {
         _ => return None,
     })
 }
+
+/// The linear colour curve. Colour maps on it hold linear light: their bytes average half the gamma ones'.
+pub const CURVE_LINEAR: u8 = 3;
 
 /// True when the colour curve marks an sRGB-encoded colour map (0 = xRGB linear, 1 = sRGB,
 /// 2 = gamma2, 3 = linear). Colour maps decode as sRGB; normal/bump maps stay linear.
@@ -130,6 +138,27 @@ pub fn bitmap_pixels_avail(c: &H3Cache, tag: usize) -> Result<(BitmapInfo, Vec<u
     let want = if info.px_size > 0 { info.px_size as usize } else { page.len() - s };
     let n = want.min(page.len() - s);
     Ok((info, page[s..s + n].to_vec()))
+}
+
+/// Image `k` of a cube bitmap as `levels x 6` byte slices (all six faces of a level together, base level
+/// first, faces +X -X +Y -Y +Z -Z). Every image owns the resource its Hardware Textures entry (+0x8C) names.
+pub fn cube_faces(c: &H3Cache, tag: usize, k: usize) -> Option<(BitmapInfo, Vec<Vec<u8>>)> {
+    let info = image_info(c, tag, k)?;
+    if info.kind != 2 { return None; }
+    let (n, o) = c.block(c.tag_meta(tag)? + 0x8C)?;
+    let (page, base) = if k < n {
+        let res = (c.data().u32_at(o + k * 8) & 0xFFFF) as usize;
+        c.read_resource(c.resources.iter().find(|e| e.is_live() && e.index == res && e.owner_tag == tag)?).ok()?
+    } else { return None };
+    let (mut out, mut at) = (Vec::new(), base);
+    for l in 0..info.levels {
+        let (w, h) = ((info.w >> l).max(1), (info.h >> l).max(1));
+        let face = chain_bytes(info.format, w, h, 1)?;
+        let Some(level) = page.get(at..at + face * 6) else { break };
+        for f in super::scene::CUBE_ORDER { out.push(level[f * face..(f + 1) * face].to_vec()); }
+        at += face * 6;
+    }
+    (!out.is_empty()).then_some((info, out))
 }
 
 /// The wgpu texture format for a bitmap, or None for one this reader does not model. `srgb`

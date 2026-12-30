@@ -40,7 +40,7 @@ pub use mesh::{
     upload_texture_rgba16f_nomip, upload_texture_rg8_snorm,
     upload_texture_dds,
     upload_texture_rgba,
-    build_authored_env_cube, build_hdr_env_cube,
+    build_authored_env_cube, build_hdr_env_cube, upload_cube, H3Terrain,
 };
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -6581,7 +6581,7 @@ mod wgsl_tests {
     /// at least what the mesh shader's `Light` / `SimpleLights` declare — wgpu only complains at the draw.
     #[test]
     fn the_light_and_simple_light_buffers_cover_their_shader_structs() {
-        let sizes = crate::rtgi::tests::min_binding_sizes(&subst(&format!("{}{}{}{}{}", crate::mesh::FOG_WGSL, crate::mesh::SHADOW_SAMPLE_WGSL, crate::rtgi::GI_FRAGMENT_WGSL, crate::rtgi::GI_SHARED_WGSL, crate::mesh::TERRAIN_WGSL)));
+        let sizes = crate::rtgi::tests::min_binding_sizes(&subst(&format!("{}{}{}{}{}{}", crate::mesh::FOG_WGSL, crate::mesh::SHADOW_SAMPLE_WGSL, crate::rtgi::GI_FRAGMENT_WGSL, crate::rtgi::GI_SHARED_WGSL, crate::mesh::H3_LIGHT_WGSL, crate::mesh::TERRAIN_WGSL)));
         let light = *sizes.get(&(0, 2)).expect("light uniform");
         let slights = *sizes.get(&(0, 6)).expect("simple lights uniform");
         assert!(super::LIGHT_UNIFORM_BYTES >= light, "Light buffer {} B < shader {light} B", super::LIGHT_UNIFORM_BYTES);
@@ -6595,7 +6595,7 @@ mod wgsl_tests {
     /// wgpu "buffer smaller than binding" startup crash, so it is caught here instead of at the draw.
     #[test]
     fn object_terms_tail_matches_the_shader_light_struct() {
-        let sizes = crate::rtgi::tests::min_binding_sizes(&subst(&format!("{}{}{}{}{}", crate::mesh::FOG_WGSL, crate::mesh::SHADOW_SAMPLE_WGSL, crate::rtgi::GI_FRAGMENT_WGSL, crate::rtgi::GI_SHARED_WGSL, crate::mesh::TERRAIN_WGSL)));
+        let sizes = crate::rtgi::tests::min_binding_sizes(&subst(&format!("{}{}{}{}{}{}", crate::mesh::FOG_WGSL, crate::mesh::SHADOW_SAMPLE_WGSL, crate::rtgi::GI_FRAGMENT_WGSL, crate::rtgi::GI_SHARED_WGSL, crate::mesh::H3_LIGHT_WGSL, crate::mesh::TERRAIN_WGSL)));
         let light = *sizes.get(&(0, 2)).expect("light uniform");
         assert_eq!(light, ((super::OBJ_TERMS_FLOAT_OFFSET + super::OBJ_TERMS_LANES) * 4) as u64, "shader Light struct size != Rust tail end");
         assert_eq!(super::LIGHT_UNIFORM_BYTES, light, "Light buffer must be exactly the shader struct");
@@ -6689,12 +6689,12 @@ mod wgsl_tests {
         // through the pipeline's own substitution helper. Validating the raw template instead is
         // what made this test fail on `__SKIN_V9__`, which is not a legal WGSL identifier and is
         // never handed to naga in that form.
-        let mesh_tpl = subst(&format!("{fog}{shad}{gi}{}{}", crate::mesh::MESH_WGSL, crate::mesh::H4_MESH_WGSL))
+        let mesh_tpl = subst(&format!("{fog}{shad}{gi}{}{}{}", crate::mesh::H3_LIGHT_WGSL, crate::mesh::MESH_WGSL, crate::mesh::H4_MESH_WGSL))
             .replace("__H4DBG__", "0.0");
         check("MESH_WGSL(unskinned)", &crate::mesh::apply_skin_subst(&mesh_tpl, false));
         check("MESH_WGSL(skinned)", &crate::mesh::apply_skin_subst(&mesh_tpl, true));
         check("WATER_WGSL", &subst(&format!("{fog}{gi}{}", crate::mesh::WATER_WGSL)));
-        check("TERRAIN_WGSL", &subst(&format!("{fog}{shad}{gi}{}", crate::mesh::TERRAIN_WGSL)));
+        check("TERRAIN_WGSL", &subst(&format!("{fog}{shad}{gi}{}{}", crate::mesh::H3_LIGHT_WGSL, crate::mesh::TERRAIN_WGSL)));
         check("SKY_MESH_WGSL", crate::mesh::SKY_MESH_WGSL);
         check("SHADOW_WGSL", crate::mesh::SHADOW_WGSL);
     }

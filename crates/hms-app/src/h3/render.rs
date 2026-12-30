@@ -111,6 +111,20 @@ pub fn headless_run(map_path: &str, out: &str, w: u32, h: u32) -> Result<()> {
         logln!("h3 effects: {} live particles in {} batches", fx.live, m.len());
         renderer.set_particle_meshes(m);
     }
+    // the hidden blocks' physics hulls, as the editor overlays them. #h3-phys
+    if let Some(v) = loaded.variant.as_ref().filter(|_| crate::physics_outlines::env_show_physics_outlines()) {
+        let c = &loaded.cache;
+        let mut tex = super::scene::TexCtx::new(c.clone(), &device, &queue);
+        let (mut ov, mut n) = (super::hulls::Overlay::default(), 0);
+        for (obje, world, _) in super::mvar::resolve_placed(c, v).0 {
+            let Some(h) = super::hulls::hidden_hull(c, obje) else { continue };
+            let g = super::objects::model_of(c, obje).and_then(|m| super::scene::decode_model_geom(c, m).ok()).filter(|g| g.tri_count() > 0);
+            if super::hulls::stands_in(&mut tex, g.as_ref(), &h) { ov.add(&h, &world); n += 1; }
+        }
+        logln!("h3 hidden-block hulls: {n} objects, {} triangles", ov.tris.len() / 3);
+        renderer.set_zone_tris(&device, Some(&ov.tris));
+        renderer.set_overlay_lines(&device, &ov.lines);
+    }
     for _ in 0..3 { renderer.render(&device, &queue, &cam, t); }
 
     // HMS_HDR_DUMP=<path.f32> (diagnostic, print/write-only): the linear pre-tonemap HDR frame

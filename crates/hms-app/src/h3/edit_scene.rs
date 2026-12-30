@@ -21,6 +21,8 @@ use hms_render::{GpuMesh, MeshRenderer, MeshVertex};
 use super::cache::H3Cache;
 use crate::h4::cache::ByteRead;
 use super::edit::{h3_tag_index, H3_MARKER_TAG};
+use super::hulls;
+use crate::h4::collision::HullGeom;
 use super::mvar::H3Variant;
 use super::scene::{decode_model_geom, upload_model_parts, H3EditorCollect, H3GeomMesh, H3ModelGeom, Lane, TexCtx};
 use crate::objscene::{ObjectScene, RebuiltLanes};
@@ -51,6 +53,8 @@ struct PickEntry {
     /// #h3-attach an hlmt variant CHILD (child obje, child variant, damage state) drawn under
     /// the parent's datum. #damage
     att: Option<(usize, Option<usize>, u8)>,
+    /// The physics hull shown for an object with nothing to see, in place of its model. #h3-phys
+    hull: Option<Arc<H3ModelGeom>>,
 }
 
 pub struct H3ObjectScene {
@@ -73,6 +77,10 @@ pub struct H3ObjectScene {
     obj_color: [f32; 4],
     field: super::objlight::H3LightField,
     picks: Vec<PickEntry>,
+    /// #h3-phys Stand-in hull per obje, and [collision, physics] hulls for the selected-object overlays.
+    stand_ins: HashMap<usize, Option<Arc<H3ModelGeom>>>,
+    hulls: std::cell::RefCell<HashMap<usize, [Option<Arc<HullGeom>>; 2]>>,
+    overlay: hulls::Overlay,
     soup: crate::decal_projector::TriSoup,
     obj_scales: HashMap<u32, f32>,
     casters: HashSet<u32>,
@@ -88,7 +96,7 @@ impl H3ObjectScene {
         let tex = collect.tex.unwrap_or_else(|| TexCtx::new(cache.clone(), device, queue));
         let mut models: HashMap<u32, Option<Arc<H3ModelGeom>>> = HashMap::new();
         models.insert(H3_MARKER_TAG, Some(Arc::new(marker_geom())));
-        H3ObjectScene { cache, variant, models, att_models: HashMap::new(), state_models: HashMap::new(), tex, obj_color: collect.obj_color, field: collect.field, picks: Vec::new(), soup: collect.soup,
+        H3ObjectScene { cache, variant, models, att_models: HashMap::new(), state_models: HashMap::new(), tex, obj_color: collect.obj_color, field: collect.field, picks: Vec::new(), stand_ins: HashMap::new(), hulls: Default::default(), overlay: Default::default(), soup: collect.soup,
             obj_scales: HashMap::new(), casters: HashSet::new(), obj_damage: HashMap::new(), dmg_states: std::cell::RefCell::new(HashMap::new()),
             last_signature: 0, rebuild_pending: false, world_bounds, failed: Vec::new() }
     }
@@ -141,13 +149,31 @@ impl H3ObjectScene {
         remaining
     }
 
+    /// The triangles a pick entry stands for.
+    fn geom_of<'a>(&'a self, p: &'a PickEntry) -> Option<&'a Arc<H3ModelGeom>> {
+        if p.hull.is_some() { return p.hull.as_ref(); }
+        match &p.att { Some(k) => self.att_models.get(k), None => self.models.get(&p.mode_tag) }?.as_ref()
+    }
+
+    /// #h3-phys Edges of the object's collision (0) or physics (1) hull where it is placed.
+    fn hull_edges(&self, o: &ObjectInfo, which: usize) -> Vec<([f32; 3], [f32; 3])> {
+        let Some(obje) = h3_tag_index(o.primary_tag) else { return Vec::new() };
+        let mut memo = self.hulls.borrow_mut();
+        let h = memo.entry(obje).or_insert_with(|| [hulls::collision_hull(&self.cache, obje), hulls::physics_hull(&self.cache, obje)].map(|h| h.map(Arc::new)));
+        h[which].as_ref().map(|h| h.world_edges(&self.placed_matrix(o))).unwrap_or_default()
+    }
+
+    fn placed_matrix(&self, o: &ObjectInfo) -> Mat4 {
+        let s = self.obj_scales.get(&o.datum).copied().unwrap_or(1.0);
+        if (s - 1.0).abs() > 1e-4 { object_matrix(o) * Mat4::from_scale(Vec3::splat(s)) } else { object_matrix(o) }
+    }
+
     fn pick_refine(&self, p: &PickEntry, origin: Vec3, dir: Vec3) -> (Option<f32>, bool) {
         let inv = p.xform.inverse();
         let lo = inv.transform_point3(origin);
         let ld = inv.transform_vector3(dir);
-        let geom = match &p.att { Some(k) => self.att_models.get(k), None => self.models.get(&p.mode_tag) };
-        match geom {
-            Some(Some(g)) if g.tri_count() > 0 => {
+        match self.geom_of(p) {
+            Some(g) if g.tri_count() > 0 => {
                 let mut best: Option<f32> = None;
                 for m in &g.meshes {
                     if let Some(t) = raycast_mesh_local(&m.verts, &m.indices, lo, ld) {
@@ -183,6 +209,7 @@ impl H3ObjectScene {
             mode_tag: mode, fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: obj_tag, variant_name_sid: 0 }];
         let colors: HashMap<u32, (u8, u8)> = HashMap::from([(PREVIEW_DATUM, (super::palette::TEAM_NEUTRAL, 0xFF))]);
         let saved_picks = std::mem::take(&mut self.picks);
+        let saved_overlay = std::mem::take(&mut self.overlay);
         let saved_sig = self.last_signature;
         let saved_pending = self.rebuild_pending;
         self.rebuild_pending = true;
@@ -195,10 +222,12 @@ impl H3ObjectScene {
         let (mut mn, mut mx) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for p in &self.picks { mn = mn.min(p.min); mx = mx.max(p.max); }
         self.picks = saved_picks;
+        let overlay = std::mem::replace(&mut self.overlay, saved_overlay);
         self.last_signature = saved_sig;
         self.rebuild_pending = saved_pending;
         if !complete { return Err(true); }
-        let Some(l) = out else { return Err(false) };
+        let Some(mut l) = out else { return Err(false) };
+        l.blend.extend(overlay.preview_mesh(mesh, device, queue));
         if mn.x > mx.x || (l.opaque.is_empty() && l.cutout.is_empty() && l.holo.is_empty() && l.holo_solid.is_empty() && l.blend.is_empty()) { return Err(false); }
         Ok((l.opaque, l.cutout, l.holo, l.holo_solid, l.blend, mn, mx))
     }
@@ -294,7 +323,7 @@ fn marker_geom() -> H3ModelGeom {
     H3ModelGeom {
         name: "editor marker cube".into(),
         materials: vec![None],
-        meshes: vec![H3GeomMesh { verts, indices, parts: vec![super::geometry::Part { material: 0, index_start: 0, index_count: 36 }] }],
+        meshes: vec![H3GeomMesh { verts, indices, parts: vec![super::geometry::Part { material: 0, index_start: 0, index_count: 36, ..Default::default() }] }],
         min: Vec3::new(-h, -h, z0),
         max: Vec3::new(h, h, z1),
     }
@@ -325,11 +354,13 @@ impl ObjectScene for H3ObjectScene {
         let mut att: HashMap<(usize, Option<usize>, u8), (Vec<Mat4>, u32)> = HashMap::new();
         let mut att_order: Vec<(usize, Option<usize>, u8)> = Vec::new();
         self.picks.clear();
+        self.overlay = Default::default();
         for o in objects {
             if o.mode_tag == 0 || o.mode_tag == 0xFFFF_FFFF { continue; }
-            let Some(Some(geom)) = self.models.get(&o.mode_tag).cloned() else { continue };
-            let s = self.obj_scales.get(&o.datum).copied().unwrap_or(1.0);
-            let m = if (s - 1.0).abs() > 1e-4 { object_matrix(o) * Mat4::from_scale(Vec3::splat(s)) } else { object_matrix(o) };
+            // a model that decodes to nothing leaves the marker cube (or the hull below)
+            let mode = if matches!(self.models.get(&o.mode_tag), Some(None)) { H3_MARKER_TAG } else { o.mode_tag };
+            let Some(Some(geom)) = self.models.get(&mode).cloned() else { continue };
+            let m = self.placed_matrix(o);
             let obje = h3_tag_index(o.primary_tag);
             let pv = obje.and_then(|ot| super::attach::object_variant_index(&self.cache, ot, 0));
             // #damage the DAMAGE pseudo-flag: when this object's hlmt variant authors the state,
@@ -356,21 +387,35 @@ impl ObjectScene for H3ObjectScene {
                     }
                 }
             }
-            let key = (o.mode_tag, sk);
-            by_mode.entry(key).or_insert_with(|| { order.push(key); Vec::new() }).push(m);
-            if let Some(g) = &sgeom { geom_by_key.entry(key).or_insert_with(|| g.clone()); }
+            let key = (mode, sk);
             let g: &H3ModelGeom = sgeom.as_deref().unwrap_or(&geom);
+            // #h3-phys a block that is solid but shows nothing (`box_*`, `wall_*`, blockers): its hull is
+            // what gets picked, outlined and measured, and the hidden-block overlay draws it
+            let hull = obje.and_then(|ot| {
+                let c = &self.cache;
+                self.stand_ins.entry(ot).or_insert_with(|| hulls::hidden_hull(c, ot).map(Arc::new)).clone()
+            }).filter(|h| hulls::stands_in(&mut self.tex, (mode != H3_MARKER_TAG).then_some(g), h));
+            if hull.is_none() || mode != H3_MARKER_TAG {
+                by_mode.entry(key).or_insert_with(|| { order.push(key); Vec::new() }).push(m);
+                if let Some(g) = &sgeom { geom_by_key.entry(key).or_insert_with(|| g.clone()); }
+            }
+            if let Some(h) = &hull {
+                self.overlay.add(h, &m);
+                let (mn, mx) = transform_aabb(h.min, h.max, &m);
+                self.picks.push(PickEntry { datum: o.datum, min: mn, max: mx, mode_tag: mode, xform: m, att: None, hull });
+            } else {
             let (mn, mx) = transform_aabb(g.min, g.max, &m);
-            self.picks.push(PickEntry { datum: o.datum, min: mn, max: mx, mode_tag: o.mode_tag, xform: m, att: None });
+            self.picks.push(PickEntry { datum: o.datum, min: mn, max: mx, mode_tag: mode, xform: m, att: None, hull: None });
             // #h3-glow nothing to see (a man cannon's model is one 3 cm card, its beam is an effect;
             // an invisible blocker cuts every part): the marker cube stands in, drawn and pickable
-            if o.mode_tag != H3_MARKER_TAG && ((g.max - g.min).max_element() < MIN_VISIBLE_SIZE || !super::scene::has_visible_part(&mut self.tex, g)) {
+            if mode != H3_MARKER_TAG && ((g.max - g.min).max_element() < MIN_VISIBLE_SIZE || !super::scene::has_visible_part(&mut self.tex, g)) {
                 let key = (H3_MARKER_TAG, 0u64);
                 by_mode.entry(key).or_insert_with(|| { order.push(key); Vec::new() }).push(m);
                 if let Some(Some(mk)) = self.models.get(&H3_MARKER_TAG) {
                     let (mn, mx) = transform_aabb(mk.min, mk.max, &m);
-                    self.picks.push(PickEntry { datum: o.datum, min: mn, max: mx, mode_tag: H3_MARKER_TAG, xform: m, att: None });
+                    self.picks.push(PickEntry { datum: o.datum, min: mn, max: mx, mode_tag: H3_MARKER_TAG, xform: m, att: None, hull: None });
                 }
+            }
             }
             // #h3-attach the object's hlmt variant children at their markers, picked under the parent
             if let Some(obje) = obje {
@@ -392,7 +437,7 @@ impl ObjectScene for H3ObjectScene {
             let (mats, datum) = &att[key];
             for m in mats {
                 let (mn, mx) = transform_aabb(g.min, g.max, m);
-                self.picks.push(PickEntry { datum: *datum, min: mn, max: mx, mode_tag: 0, xform: *m, att: Some(*key) });
+                self.picks.push(PickEntry { datum: *datum, min: mn, max: mx, mode_tag: 0, xform: *m, att: Some(*key), hull: None });
             }
         }
         let mut lanes = RebuiltLanes { opaque: Vec::new(), cutout: Vec::new(), holo: Vec::new(), holo_solid: Vec::new(), blend: Vec::new() };
@@ -456,7 +501,7 @@ impl ObjectScene for H3ObjectScene {
 
     fn object_obb(&self, datum: u32) -> Option<crate::construct::Obb> {
         let p = self.picks.iter().find(|p| p.datum == datum && p.att.is_none()).or_else(|| self.picks.iter().find(|p| p.datum == datum))?;
-        let Some(Some(g)) = self.models.get(&p.mode_tag).filter(|_| p.att.is_none()) else { return Some(crate::construct::Obb::from_aabb(p.min, p.max)) };
+        let Some(g) = self.geom_of(p).filter(|_| p.att.is_none()) else { return Some(crate::construct::Obb::from_aabb(p.min, p.max)) };
         if g.tri_count() == 0 { return Some(crate::construct::Obb::from_aabb(p.min, p.max)); }
         let (mut lmn, mut lmx) = (g.min, g.max);
         // grow the local box by every attachment's world box (the turret is inside the gizmo box)
@@ -484,8 +529,7 @@ impl ObjectScene for H3ObjectScene {
         for p in order {
             saw = true;
             let cap = if p.att.is_some() { ATT_LINES } else { MAX_LINES };
-            let geom = match &p.att { Some(k) => self.att_models.get(k), None => self.models.get(&p.mode_tag) };
-            let Some(Some(g)) = geom else { continue };
+            let Some(g) = self.geom_of(p) else { continue };
             'meshes: for m in &g.meshes {
                 for tri in m.indices.chunks_exact(3) {
                     if out.len() >= cap * 2 { break 'meshes; }
@@ -563,9 +607,9 @@ impl ObjectScene for H3ObjectScene {
         h3_tag_index(tag).and_then(|t| self.cache.tag_class(t)).map(|c| String::from_utf8_lossy(&c).into_owned())
     }
 
-    fn blocker_overlay(&self) -> (&[([f32; 3], [f32; 4])], &[([f32; 3], [f32; 3], [f32; 3])]) { (&[], &[]) }
-    fn collision_world_edges(&self, _o: &ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { Vec::new() }
-    fn physics_world_edges(&self, _o: &ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { Vec::new() }
+    fn blocker_overlay(&self) -> (&[([f32; 3], [f32; 4])], &[([f32; 3], [f32; 3], [f32; 3])]) { (&self.overlay.tris, &self.overlay.lines) }
+    fn collision_world_edges(&self, o: &ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { self.hull_edges(o, 0) }
+    fn physics_world_edges(&self, o: &ObjectInfo) -> Vec<([f32; 3], [f32; 3])> { self.hull_edges(o, 1) }
     fn pick_entry_counts(&self, datum: u32) -> (usize, usize) {
         let all: Vec<&PickEntry> = self.picks.iter().filter(|p| p.datum == datum).collect();
         (all.len(), all.iter().filter(|p| p.att.is_some()).count())
@@ -637,6 +681,47 @@ mod tests {
         }
         eprintln!("SNAP {} structures, {} not flush: {bad:#?}", rows.len(), bad.len());
         assert!(bad.is_empty());
+    }
+
+    /// #h3-phys Every palette block that is solid but shows nothing is drawn as its hull, picked by a
+    /// ray through that hull and measured by it, and the marker cube is gone. Software adapter.
+    #[test]
+    #[ignore]
+    fn invisible_blocks_show_and_pick_their_hull() {
+        let instance = wgpu::Instance::default();
+        let Some(ad) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() })) else { return };
+        let (device, queue) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("h3-hulls"),
+            required_features: ad.features() & wgpu::Features::TEXTURE_COMPRESSION_BC, required_limits: ad.limits(), memory_hints: wgpu::MemoryHints::MemoryUsage }, None)).unwrap();
+        let mr = hms_render::SceneRenderer::new(&device, &queue, (64, 64)).mesh_renderer_arc();
+        let (mut shown, mut maps) = (std::collections::BTreeSet::new(), 0);
+        for map in ["sandbox", "guardian", "zanzibar", "shrine"] {
+            let Some(c) = maps_dir().map(|d| d.join(format!("{map}.map"))).filter(|p| p.is_file()).and_then(|p| H3Cache::open(&p).ok()) else { continue };
+            maps += 1;
+            let c = Arc::new(c);
+            let mut es = H3ObjectScene::new(H3EditorAssets { cache: c.clone(), variant: None, canvas: None, scenario_owned: false,
+                collect: super::super::scene::H3EditorCollect::new(), world_bounds: (Vec3::ZERO, Vec3::ZERO) }, &device, &queue);
+            for it in palette(&c) {
+                let Some(h) = hulls::hidden_hull(&c, it.tag) else { continue };
+                let drawn = it.mode_tag.and_then(|m| decode_model_geom(&c, m).ok()).map_or(0.0, |g| (g.max - g.min).max_element());
+                if drawn > 0.2 { continue; }
+                let o = ObjectInfo { datum: 7, type_sig: 0, sig0: 0, sig1: 0, pos: [5.0, -3.0, 2.0], health: 1.0, shield: 1.0, mode_tag: it.mode_tag.map_or(H3_MARKER_TAG, super::super::edit::h3_tag),
+                    fwd: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: super::super::edit::h3_tag(it.tag), variant_name_sid: 0 };
+                for _ in 0..50 { ObjectScene::maybe_rebuild(&mut es, std::slice::from_ref(&o), &HashMap::new(), &mr, &device, &queue); if !es.rebuild_pending { break; } }
+                if (h.max - h.min).max_element() <= 2.0 * drawn { continue; }
+                assert_eq!(es.blocker_overlay().0.len(), h.tri_count() * 3, "{map} {}", it.name);
+                let (a, b) = es.aabb_of(7).unwrap();
+                let (wmn, wmx) = transform_aabb(h.min, h.max, &object_matrix(&o));
+                assert!((Vec3::from(a) - wmn).length() < 0.6 && (Vec3::from(b) - wmx).length() < 0.6, "{map} {}: {a:?} {b:?}", it.name);
+                assert!(!es.picks.iter().any(|p| p.mode_tag == H3_MARKER_TAG && p.hull.is_none()), "{map} {}: still a marker cube", it.name);
+                let t = &es.blocker_overlay().0[..3];
+                let mid = (Vec3::from(t[0].0) + Vec3::from(t[1].0) + Vec3::from(t[2].0)) / 3.0;
+                assert_eq!(es.pick(mid + Vec3::new(0.3, 0.2, 40.0), Vec3::new(-0.3, -0.2, -40.0).normalize()), Some(7), "{map} {}", it.name);
+                assert!(!es.physics_world_edges(&o).is_empty() || !es.collision_world_edges(&o).is_empty());
+                shown.insert(it.name.clone());
+            }
+        }
+        eprintln!("HULLS {} blocks on {maps} maps: {shown:?}", shown.len());
+        assert!(maps == 0 || shown.iter().filter(|n| n.contains("box_") || n.contains("wall_")).count() > 3);
     }
 
     /// Every object outside the Forge palette, drawn ALONE through the editor's own object path

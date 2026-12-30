@@ -1,4 +1,4 @@
-//! `phmo` rigid bodies -> settle shapes, for both games. #settle
+//! `phmo` rigid bodies -> settle shapes, for Reach, Halo 4 and Halo 3 (`HALO3`). #settle
 //!
 //! The physics_model tag layout is Reach's in both games (Assembly `ReachMCC/phmo.xml` and
 //! `Halo4MCC/phmo.xml`, cross-checked against `reach_tag_test.exe`'s reflection through ReverseMe
@@ -114,9 +114,22 @@ use glam::{Mat3, Mat4, Vec3};
 
 use crate::physics_settle::{ConvexShape, RigidBodyDef, ShapeMaterial};
 
-/// Where the two games differ.
+/// Where the games differ.
 #[derive(Clone, Copy, Debug)]
 pub struct PhmoLayout {
+    /// How far every block reference sits BELOW the `OFF_*` constants (Halo 3: 4).
+    pub block_shift: usize,
+    pub sphere_elem: usize,
+    pub sphere_centre: usize,
+    pub list_elem: usize,
+    pub mopp_elem: usize,
+    /// The MOPP's child shape: type u16, index i16 at +2.
+    pub mopp_child: usize,
+    pub rb_motion: usize,
+    /// Linear damping f32, angular damping at +4.
+    pub rb_damping: usize,
+    /// The per-axis inertia scale at 0x24 (Halo 3 has only the single one at 0x20).
+    pub rb_inertia_xyz: bool,
     pub rb_elem: usize,
     pub rb_shape_type: usize,
     pub rb_shape_index: usize,
@@ -126,8 +139,12 @@ pub struct PhmoLayout {
     pub poly_elem: usize,
 }
 
-pub const REACH: PhmoLayout = PhmoLayout { rb_elem: 0xD0, rb_shape_type: 0xA8, rb_shape_index: 0xAA, rb_mass: 0xB0, rb_com: 0x60, rb_inertia: 0x70, poly_elem: 0xB0 };
-pub const HALO4: PhmoLayout = PhmoLayout { rb_elem: 0xE0, rb_shape_type: 0xB8, rb_shape_index: 0xBA, rb_mass: 0xC0, rb_com: 0x70, rb_inertia: 0x80, poly_elem: 0xA0 };
+pub const REACH: PhmoLayout = PhmoLayout { block_shift: 0, sphere_elem: SPHERE_ELEM, sphere_centre: 0xA0, list_elem: LIST_ELEM, mopp_elem: MOPP_ELEM, mopp_child: 0x58, rb_motion: 0x1C, rb_damping: 0x30, rb_inertia_xyz: true, rb_elem: 0xD0, rb_shape_type: 0xA8, rb_shape_index: 0xAA, rb_mass: 0xB0, rb_com: 0x60, rb_inertia: 0x70, poly_elem: 0xB0 };
+pub const HALO4: PhmoLayout = PhmoLayout { block_shift: 0, sphere_elem: SPHERE_ELEM, sphere_centre: 0xA0, list_elem: LIST_ELEM, mopp_elem: MOPP_ELEM, mopp_child: 0x58, rb_motion: 0x1C, rb_damping: 0x30, rb_inertia_xyz: true, rb_elem: 0xE0, rb_shape_type: 0xB8, rb_shape_index: 0xBA, rb_mass: 0xC0, rb_com: 0x70, rb_inertia: 0x80, poly_elem: 0xA0 };
+/// Halo 3 (Assembly `Halo3MCC/phmo.xml`, checked on every installed map by `h3::hulls`): the same
+/// blocks 4 bytes earlier, smaller sphere / list / MOPP / rigid body elements. The rigid body
+/// `flags` bits differ too and are not translated; nothing that reads this layout uses them.
+pub const HALO3: PhmoLayout = PhmoLayout { block_shift: 4, sphere_elem: 0xA0, sphere_centre: 0x90, list_elem: 0x60, mopp_elem: 0x40, mopp_child: 0x28, rb_motion: 0x1A, rb_damping: 0x24, rb_inertia_xyz: false, rb_elem: 0xC0, rb_shape_type: 0x58, rb_shape_index: 0x5A, rb_mass: 0x60, rb_com: 0x70, rb_inertia: 0x80, poly_elem: 0xA0 };
 
 /// Tag-meta offsets of the blocks the walker reads (count i32 @off, pointer @off+4) and their
 /// element sizes where both games agree.
@@ -226,18 +243,19 @@ pub const CONSTRAINT_BLOCKS: [(usize, usize); 8] = [
 impl PhmoBlocks {
     /// Fill every block through `read(meta_offset, element_size) -> bytes`.
     pub fn read(l: &PhmoLayout, mut read: impl FnMut(usize, usize) -> Vec<u8>) -> PhmoBlocks {
+        let mut read = |off: usize, elem: usize| read(off - l.block_shift, elem);
         PhmoBlocks {
             rigid_bodies: read(OFF_RIGID_BODIES, l.rb_elem),
-            spheres: read(OFF_SPHERES, SPHERE_ELEM),
+            spheres: read(OFF_SPHERES, l.sphere_elem),
             multi_spheres: read(OFF_MULTI_SPHERES, MULTI_SPHERE_ELEM),
             pills: read(OFF_PILLS, PILL_ELEM),
             boxes: read(OFF_BOXES, BOX_ELEM),
             triangles: read(OFF_TRIANGLES, TRIANGLE_ELEM),
             polyhedra: read(OFF_POLYHEDRA, l.poly_elem),
             four_vectors: read(OFF_FOUR_VECTORS, FOUR_VECTOR_ELEM),
-            lists: read(OFF_LISTS, LIST_ELEM),
+            lists: read(OFF_LISTS, l.list_elem),
             list_shapes: read(OFF_LIST_SHAPES, LIST_SHAPE_ELEM),
-            mopps: read(OFF_MOPPS, MOPP_ELEM),
+            mopps: read(OFF_MOPPS, l.mopp_elem),
             constraints: CONSTRAINT_BLOCKS
                 .iter()
                 .filter_map(|(off, elem)| {
@@ -332,8 +350,8 @@ impl Walker<'_> {
         let i = idx as usize;
         match ty {
             SHAPE_SPHERE => {
-                let Some(e) = elem(&self.b.spheres, i, SPHERE_ELEM) else { return };
-                if let Some(s) = ConvexShape::sphere(m.transform_point3(vec3_at(e, 0xA0)), radius(e), material(e)) {
+                let Some(e) = elem(&self.b.spheres, i, self.l.sphere_elem) else { return };
+                if let Some(s) = ConvexShape::sphere(m.transform_point3(vec3_at(e, self.l.sphere_centre)), radius(e), material(e)) {
                     out.push(s);
                     self.counts.spheres += 1;
                 }
@@ -409,10 +427,10 @@ impl Walker<'_> {
                 }
             }
             SHAPE_LIST => {
-                let Some(_) = elem(&self.b.lists, i, LIST_ELEM) else { return };
+                let Some(_) = elem(&self.b.lists, i, self.l.list_elem) else { return };
                 let mut start = 0usize;
-                for k in 0..i { start += i32_at(&self.b.lists, k * LIST_ELEM + 0x38).max(0) as usize; }
-                let cnt = i32_at(&self.b.lists, i * LIST_ELEM + 0x38).max(0) as usize;
+                for k in 0..i { start += i32_at(&self.b.lists, k * self.l.list_elem + 0x38).max(0) as usize; }
+                let cnt = i32_at(&self.b.lists, i * self.l.list_elem + 0x38).max(0) as usize;
                 let nls = self.b.list_shapes.len() / LIST_SHAPE_ELEM;
                 for k in start..(start + cnt).min(nls) {
                     let e = k * LIST_SHAPE_ELEM;
@@ -421,8 +439,8 @@ impl Walker<'_> {
                 }
             }
             SHAPE_MOPP => {
-                let Some(e) = elem(&self.b.mopps, i, MOPP_ELEM) else { return };
-                let (ty, ix) = (u16_at(e, 0x58), i16_at(e, 0x5A));
+                let Some(e) = elem(&self.b.mopps, i, self.l.mopp_elem) else { return };
+                let (ty, ix) = (u16_at(e, self.l.mopp_child), i16_at(e, self.l.mopp_child + 2));
                 self.emit(ty, ix, m, depth + 1, out);
             }
             6 => self.counts.phantoms += 1,
@@ -461,7 +479,7 @@ pub fn rigid_bodies(b: &PhmoBlocks, l: &PhmoLayout, nodes: &[Mat4]) -> (Vec<Rigi
             bm * t * bm.transpose()
         });
         let s_all = f32_at(e, 0x20);
-        let s_xyz = vec3_at(e, 0x24);
+        let s_xyz = if l.rb_inertia_xyz { vec3_at(e, 0x24) } else { Vec3::ZERO };
         let inertia_scale = Vec3::new(
             if s_xyz.x > 0.0 { s_xyz.x } else { s_all },
             if s_xyz.y > 0.0 { s_xyz.y } else { s_all },
@@ -473,9 +491,9 @@ pub fn rigid_bodies(b: &PhmoBlocks, l: &PhmoLayout, nodes: &[Mat4]) -> (Vec<Rigi
             com,
             inertia,
             inertia_scale,
-            lin_damping: f32_at(e, 0x30),
-            ang_damping: f32_at(e, 0x34),
-            motion_type: u8_at(e, 0x1C),
+            lin_damping: f32_at(e, l.rb_damping),
+            ang_damping: f32_at(e, l.rb_damping + 4),
+            motion_type: u8_at(e, l.rb_motion),
             flags: u16_at(e, 0x18),
             node,
         });
@@ -772,23 +790,23 @@ pub fn phantom_volumes(b: &PhmoBlocks, l: &PhmoLayout, nodes: &[Mat4], phantoms:
     let mut w = Walker { b, l, poly_fv_start, counts: ShapeCounts::default() };
     // (shape type, index) of every type-6 entry reachable from a rigid body, with the node matrix
     // of the body that reaches it
-    fn reach(b: &PhmoBlocks, ty: u16, ix: i16, depth: usize, out: &mut Vec<i16>) {
+    fn reach(b: &PhmoBlocks, l: &PhmoLayout, ty: u16, ix: i16, depth: usize, out: &mut Vec<i16>) {
         if ix < 0 || depth > MAX_DEPTH { return; }
         match ty {
             6 => out.push(ix),
             SHAPE_LIST => {
                 let i = ix as usize;
-                if elem(&b.lists, i, LIST_ELEM).is_none() { return; }
-                let start: usize = (0..i).map(|k| i32_at(&b.lists, k * LIST_ELEM + 0x38).max(0) as usize).sum();
-                let cnt = i32_at(&b.lists, i * LIST_ELEM + 0x38).max(0) as usize;
+                if elem(&b.lists, i, l.list_elem).is_none() { return; }
+                let start: usize = (0..i).map(|k| i32_at(&b.lists, k * l.list_elem + 0x38).max(0) as usize).sum();
+                let cnt = i32_at(&b.lists, i * l.list_elem + 0x38).max(0) as usize;
                 let nls = b.list_shapes.len() / LIST_SHAPE_ELEM;
                 for k in start..(start + cnt).min(nls) {
-                    reach(b, u16_at(&b.list_shapes, k * LIST_SHAPE_ELEM), i16_at(&b.list_shapes, k * LIST_SHAPE_ELEM + 2), depth + 1, out);
+                    reach(b, l, u16_at(&b.list_shapes, k * LIST_SHAPE_ELEM), i16_at(&b.list_shapes, k * LIST_SHAPE_ELEM + 2), depth + 1, out);
                 }
             }
             SHAPE_MOPP => {
-                if let Some(e) = elem(&b.mopps, ix as usize, MOPP_ELEM) {
-                    reach(b, u16_at(e, 0x58), i16_at(e, 0x5A), depth + 1, out);
+                if let Some(e) = elem(&b.mopps, ix as usize, l.mopp_elem) {
+                    reach(b, l, u16_at(e, l.mopp_child), i16_at(e, l.mopp_child + 2), depth + 1, out);
                 }
             }
             _ => {}
@@ -800,13 +818,13 @@ pub fn phantom_volumes(b: &PhmoBlocks, l: &PhmoLayout, nodes: &[Mat4], phantoms:
         let e = &b.rigid_bodies[i * l.rb_elem..(i + 1) * l.rb_elem];
         let m = node_matrix(nodes, i16_at(e, 0));
         let mut found = Vec::new();
-        reach(b, u16_at(e, l.rb_shape_type), i16_at(e, l.rb_shape_index), 0, &mut found);
+        reach(b, l, u16_at(e, l.rb_shape_type), i16_at(e, l.rb_shape_index), 0, &mut found);
         for p in found {
             let Some(wrap) = elem(phantoms, p as usize, PHANTOM_ELEM) else { continue };
             let (ty, ix) = (u16_at(wrap, 0x20), i16_at(wrap, 0x22));
             // the wrapped primitive's own header: material byte @4
             let (block, size) = match ty {
-                SHAPE_SPHERE => (&b.spheres, SPHERE_ELEM),
+                SHAPE_SPHERE => (&b.spheres, l.sphere_elem),
                 SHAPE_PILL => (&b.pills, PILL_ELEM),
                 SHAPE_BOX => (&b.boxes, BOX_ELEM),
                 SHAPE_POLYHEDRON => (&b.polyhedra, l.poly_elem),

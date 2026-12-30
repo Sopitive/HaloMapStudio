@@ -78,6 +78,7 @@ mod map_spawns; // View > Show map spawn points
 mod mapcat;
 mod mccimport; // #mcc-import  Settings ▸ Controls & keyboard ▸ Import from MCC (read-only)
 mod physics_outlines; // View > Show physics outlines (hidden-blocker hulls)
+mod sound_effects; // View > "Show sounds and effects" (Halo 3)
 mod collision_bsp;
 mod object_hulls; // #collision  placed-object static hulls with the Havok convex radius put back // #collision  the ENGINE's structure collision BSP (sbsp resource), read in Rust
 mod play_phys; // #play  the player movement constants, read out of the bipd + matg tags
@@ -3557,6 +3558,8 @@ struct App {
     /// the variant's own spawns are never affected (they live in mvar_objects).
     scenario_spawn_tags: std::collections::HashSet<u32>,
     show_map_spawns: bool,
+    /// Placed sound / effect scenery is drawn and selectable (sound_effects.rs).
+    show_sound_fx: bool,
     /// Forge objects loaded OFFLINE from a selected .mvar variant (resolved through the
     /// sandbox palette to render_models + placed at each record's pos/orientation).
     /// Merged into the render like scenario_objects, so a variant renders with no live game.
@@ -4177,6 +4180,7 @@ impl App {
             tag_ident_cache: Default::default(),
             scenario_spawn_tags: Default::default(),
             show_map_spawns: map_spawns::load_setting(),
+            show_sound_fx: sound_effects::load_setting(),
             current_variant_path: None,
             variant_title: String::new(),
             variant_globals: None,
@@ -5431,7 +5435,8 @@ impl App {
         // table, its selection, its panels and the collision gather all keep seeing the vehicle,
         // and nothing about the user's unsaved variant changes. `maybe_rebuild` hashes the set it
         // is given, so starting and ending a ride each cost exactly one rebuild.
-        let hidden = self.play.as_ref().map(|p| p.hidden_datums()).unwrap_or_default();
+        let mut hidden = self.play.as_ref().map(|p| p.hidden_datums()).unwrap_or_default();
+        hidden.extend(objects.iter().filter(|o| self.sound_fx_hidden(o.primary_tag)).map(|o| o.datum));
         if diag {
             let valid = objects.iter().filter(|o| o.mode_tag != 0 && o.mode_tag != 0xFFFF_FFFF).count();
             let sample: Vec<u32> = objects.iter().take(5).map(|o| o.mode_tag).collect();
@@ -5667,7 +5672,7 @@ impl App {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         h = mix(h, self.scenario_objects.len() as u64);
         h = mix(h, self.scenario_spawn_tags.len() as u64);
-        h = mix(h, self.show_map_spawns as u64);
+        h = mix(h, self.show_map_spawns as u64 | (self.show_sound_fx as u64) << 1);
         h = mix(h, self.sc_convention as u64);
         h = mix(h, self.obj_globals.scaled as u64 | ((self.obj_globals.shadowcasters as u64) << 1));
         for list in [&self.mvar_objects, &self.local_objects] {
@@ -6973,6 +6978,7 @@ impl App {
         self.mvar_objects
             .iter()
             .chain(self.local_objects.iter())
+            .filter(|o| !self.sound_fx_hidden(o.primary_tag))
             .map(|o| (o.datum, o.pos, self.objscene().and_then(|s| s.aabb_of(o.datum))))
             .collect()
     }
@@ -8574,11 +8580,36 @@ impl App {
 
     /// Select every offline forge object (variant + placed). Shared by Ctrl+A and
     /// Edit > Select all.
+    /// Is this object switched off by View > "Show sounds and effects"?
+    pub(crate) fn sound_fx_hidden(&self, obj_tag: u32) -> bool { !self.show_sound_fx && self.is_sound_fx(obj_tag) }
+
+    fn is_sound_fx(&self, obj_tag: u32) -> bool {
+        self.h3_active && h3::edit::h3_tag_index(obj_tag).and_then(|t| self.h3_scene.as_ref()?.cache().tag_class(t)).is_some_and(sound_effects::is_sound_or_effect)
+    }
+
+    pub(crate) fn set_show_sound_fx(&mut self, on: bool) {
+        self.show_sound_fx = on;
+        sound_effects::save_setting(on);
+        let gone: Vec<u32> = self.mvar_objects.iter().chain(&self.local_objects).filter(|o| self.sound_fx_hidden(o.primary_tag)).map(|o| o.datum).collect();
+        let (kept, primary) = physics_outlines::prune_selection(&self.selected_set, self.selected_datum, |d| !gone.contains(&d));
+        if kept.len() != self.selected_set.len() || primary != self.selected_datum {
+            self.selected_set = kept;
+            self.selected_datum = primary;
+            self.apply_selection_highlight();
+        }
+    }
+
+    fn sound_fx_status(&self) -> String {
+        let n = self.mvar_objects.iter().chain(&self.local_objects).filter(|o| self.is_sound_fx(o.primary_tag)).count();
+        format!("sounds and effects: {} ({n} placed)", if self.show_sound_fx { "shown" } else { "hidden" })
+    }
+
     fn select_all_objects(&mut self) {
         let all: Vec<u32> = self
             .mvar_objects
             .iter()
             .chain(self.local_objects.iter())
+            .filter(|o| !self.sound_fx_hidden(o.primary_tag))
             .map(|o| o.datum)
             .collect();
         let n = all.len();
@@ -9674,6 +9705,10 @@ impl App {
                     self.renderer.set_show_markers(on); // the Halo 4 marker lane
                 }
                 Ok(self.map_spawns_status())
+            }
+            EditorCommand::SoundEffects(set) => {
+                if let Some(on) = set { self.set_show_sound_fx(on); }
+                Ok(self.sound_fx_status())
             }
             // Persisted like the View checkbox; rebuild_overlays runs after the script.
             EditorCommand::PhysicsOutlines(set) => {
@@ -15978,6 +16013,15 @@ impl App {
                 {
                     map_spawns::save_setting(self.show_map_spawns);
                     self.renderer.set_show_markers(self.show_map_spawns);
+                }
+                if self.h3_active {
+                    let mut on = self.show_sound_fx;
+                    if ui.checkbox(&mut on, "Show sounds and effects")
+                        .on_hover_text(format!("Draw the sound and effect objects placed in the variant (the yellow cubes and their particles). Hidden ones cannot be clicked or box-selected; they stay in the object list and are still saved. {}.", self.sound_fx_status()))
+                        .changed()
+                    {
+                        self.set_show_sound_fx(on);
+                    }
                 }
                 // The hull overlay (orange volume + outline) of every forge-placed
                 // HIDDEN block -- the only way to see the invisible blocks a variant placed, so ON

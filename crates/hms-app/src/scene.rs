@@ -15938,6 +15938,7 @@ impl SceneController {
                         detail_curve: [0usize, 1, 2, 3].map(|l| curve_exp(tt.detail[l])),
                         bump_snorm: [0usize, 1, 2, 3].map(|l| is_dxn(tt.bump[l])),
                         detail_bump_snorm: [0usize, 1, 2, 3].map(|l| is_dxn(tt.detail_bump[l])),
+                        h3: Default::default(),
                     };
                     for (m4, _, _, _, pvi) in instances.iter() {
                         // The placement's ENGINE sample (ray hit lightmap + bounce, or airprobe
@@ -15957,7 +15958,7 @@ impl SceneController {
                                 None => [1.0, 1.0, 1.0, 1.0],
                             };
                         }
-                        let mut gm = mesh.upload_terrain_mesh(device, queue, &verts, uidx, bv, dv, blend_v, bmv, dbv, &params, None, *m4); // This unit's indices (== dec.indices when single)
+                        let mut gm = mesh.upload_terrain_mesh(device, queue, &verts, uidx, bv, dv, blend_v, bmv, dbv, &params, None, None, *m4); // This unit's indices (== dec.indices when single)
                         gm.casts_shadow = grp_casts;
                         meshes.push(gm);
                     }
@@ -20391,8 +20392,10 @@ impl SceneController {
                         detail_curve,
                         bump_snorm,
                         detail_bump_snorm,
+                        h3: Default::default(),
                     },
                     terrain_lm,
+                    None,
                     Mat4::IDENTITY,
                 );
                 if ev("HMS_MAT15_DIAG").is_ok() && tt.blend_type == 1 {
@@ -22009,8 +22012,7 @@ impl SceneController {
                     eprint!("{s}");
                 }
                 let m = mesh.upload_water_mesh(
-                    device, queue, &dec.verts, &dec.indices, view, slope_view, &wp, env_cube_view, foam_view, gshape_view, water_lm,
-                );
+                    device, queue, &dec.verts, &dec.indices, view, slope_view, &wp, env_cube_view, foam_view, gshape_view, water_lm, None);
                 water.push(m);
                 // This water volume's surface plane. dec.max.z = top surface
                 // (Halo +Z up); XY AABB = footprint; murk from p0.y; fog tint = deep colour

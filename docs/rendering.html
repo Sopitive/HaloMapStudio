@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.2 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.3 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -96,6 +96,7 @@
 <tr><td><em>Boundary shapes</em></td><td>on</td><td>Sphere / cylinder / box zones of teleporters and objectives.</td></tr>
 <tr><td><em>Collision (selected)</em>, <em>Physics (selected)</em></td><td>off</td><td>Overlay the selected object's collision model (cyan) and physics model (orange) as a wireframe hull. Works on <strong>Reach, Halo 4 and Halo 2 Anniversary</strong>; a piece that ships no such model draws nothing (Halo 4's Forge blockers, for instance, carry only a physics model). Script: <code>collision on|off</code>, <code>physics on|off</code>.</td></tr>
 <tr><td><em>Show map spawn points</em></td><td>off (persisted)</td><td>The base map's built-in spawn markers. <code>map_spawns.txt</code>, script <code>mapspawns</code>, headless <code>HMS_MAP_SPAWNS=1</code>.</td></tr>
+<tr><td><em>Show sounds and effects</em> (Halo 3)</td><td>on (persisted)</td><td>The yellow cubes and particles of placed sounds and effects. Hidden ones cannot be clicked or box-selected; they stay in the object list and are still saved. <code>sound_effects.txt</code>, script <code>soundfx</code>.</td></tr>
 <tr><td><em>Show hidden-block physics hulls</em></td><td>on (persisted)</td><td>Orange physics hulls of the variant's invisible blocks. <code>physics_outlines.txt</code>, script <code>outlines</code>, headless <code>HMS_PHYSICS_OUTLINES=0</code> to hide.</td></tr>
 <tr><td><em>Show in-game pose (ghost)</em></td><td>off (persisted)</td><td>Draw the selected object(s) a second time, in violet, at the pose the <code>.mvar</code> will actually hold after the game's position / rotation quantisers &mdash; so the drift a save costs is visible before you save. It rides the depth-ALWAYS line lane, because at true scale the ghost sits inside the object's own surface. An <em>exaggerate</em> factor beside the checkbox amplifies the drift (&times;1 = the truth); the status bar says the ghost is on and says <em>EXAGGERATED &times;N</em> whenever the factor is not 1, so an amplified ghost is never read as the real result. An exactly-representable pose draws no ghost. <code>quant_ghost.txt</code>, script <code>precision ghost on|off|&lt;factor&gt;</code>, script-host <code>HMS_QUANT_GHOST=1</code> (or <code>1x40</code>). See <a href="editing.html#precision">Save precision</a>.</td></tr>
 <tr><td><em>Selection wireframe through objects</em></td><td>off (persisted)</td><td>Draw the selected object's wireframe THROUGH anything in front of it (the depth test is switched off for that lane), so a piece buried in the terrain or behind a wall still shows its whole outline. Off = the wireframe is hidden where geometry covers it. Independent of this switch, every selection wireframe is drawn as a near-black outline under a bright gold core, and the core is held at a fixed brightness whatever the scene exposure is doing &mdash; so it reads on a white Halo 4 Forge piece under a blown-out sky as well as in a dark interior. <code>wire_xray.txt</code>, script <code>wirexray on|off|get</code>, script-host <code>HMS_WIRE_XRAY=1</code>.</td></tr>
@@ -130,7 +131,7 @@
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.9.2 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.3 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

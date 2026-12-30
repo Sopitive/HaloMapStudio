@@ -125,6 +125,18 @@ pub struct Part {
     pub material: i16,
     pub index_start: u32,
     pub index_count: u32,
+    /// 5 = `LIGHTMAP_ONLY`; the others only choose the pass (2/3 opaque, 4 transparent). #h3-lightmap-only
+    pub part_type: u8,
+}
+
+impl Part {
+    /// Geometry the lightmapper baked light from and the game never draws (`z_invis_lightquad`, the
+    /// light boxes' emissive copies): halo3.dll's structure and object renderers both skip type 5
+    /// (0x18027F05E, 0x1802B5B2C).
+    pub const LIGHTMAP_ONLY: u8 = 5;
+    pub fn read(d: &[u8], p: usize) -> Self {
+        Part { material: d.i16_at(p), index_start: d.u16_at(p + 4) as u32, index_count: d.u16_at(p + 6) as u32, part_type: d.u8_at(p + 0xC) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -318,7 +330,7 @@ pub fn load_bsp(c: &H3Cache, sbsp_tag: usize) -> Result<H3Bsp> {
                 if let Some((pc, pp)) = c.block(e) {
                     for k in 0..pc.min(4096) {
                         let p = pp + k * PART_ELEM;
-                        m.parts.push(Part { material: d.i16_at(p), index_start: d.u16_at(p + 4) as u32, index_count: d.u16_at(p + 6) as u32 });
+                        m.parts.push(Part::read(d, p));
                     }
                 }
                 for k in 0..8 { m.vb[k] = d.i16_at(e + 0x18 + k * 2); }
@@ -541,12 +553,13 @@ pub fn decode_mesh_generic(c: &H3Cache, g: &GeometryResource, m: &MeshDef, bound
                     idx.extend_from_slice(&[a, b, cc]);
                 }
             }
-            parts.push(Part { material: p.material, index_start: start, index_count: idx.len() as u32 - start });
+            parts.push(Part { material: p.material, index_start: start, index_count: idx.len() as u32 - start, ..*p });
         }
         (idx, parts)
     } else {
         (clean, m.parts.clone())
     };
+    let parts = parts.into_iter().filter(|p| p.part_type != Part::LIGHTMAP_ONLY).collect();
     Ok(Some(DecodedMesh { verts, indices, parts }))
 }
 
@@ -724,8 +737,8 @@ mod tests {
                 let (a, n) = nrm_agree(&dm);
                 // the same vertices with the raw index stream re-read as a STRIP, and with the
                 // list shifted by 1 / 2 entries (an alignment slip)
-                let as_strip = { let mut d = dm.clone(); d.indices = strip_to_list(&dm.indices); d.parts = vec![Part { material: 0, index_start: 0, index_count: d.indices.len() as u32 }]; nrm_agree(&d).0 };
-                let shifted = |k: usize| { let mut d = dm.clone(); d.indices = dm.indices[k..].to_vec(); d.parts = vec![Part { material: 0, index_start: 0, index_count: (d.indices.len() / 3 * 3) as u32 }]; nrm_agree(&d).0 };
+                let as_strip = { let mut d = dm.clone(); d.indices = strip_to_list(&dm.indices); d.parts = vec![Part { material: 0, index_start: 0, index_count: d.indices.len() as u32, ..Default::default() }]; nrm_agree(&d).0 };
+                let shifted = |k: usize| { let mut d = dm.clone(); d.indices = dm.indices[k..].to_vec(); d.parts = vec![Part { material: 0, index_start: 0, index_count: (d.indices.len() / 3 * 3) as u32, ..Default::default() }]; nrm_agree(&d).0 };
                 eprintln!("NRM {label:18} mesh {mi:3} type {}: list agreement {a:.3} ({n} tris) | as strip {as_strip:.3} | list+1 {:.3} list+2 {:.3} | first idx {:?}", bsp.meshes[mi].index_type, shifted(1), shifted(2), &dm.indices[..12.min(dm.indices.len())]);
             }
         }
@@ -1368,6 +1381,25 @@ mod tests {
     }
 }
 
-
-
-
+#[cfg(test)]
+mod lightmap_only_tests {
+    use super::*;
+    /// Snowbound's cave holds a big `z_invis_lightquad`: read from the map, never handed out to draw.
+    #[test]
+    fn lightmap_only_parts_are_read_but_not_drawn() {
+        let Some(p) = crate::h3::cache::maps_dir().map(|d| d.join("snowbound.map")).filter(|p| p.is_file()) else { return };
+        let c = H3Cache::open(&p).unwrap();
+        let (mut read, mut quads, mut drawn) = (0, 0, 0);
+        for t in c.find_tags(b"sbsp") {
+            let b = load_bsp(&c, t).unwrap();
+            for i in 0..b.meshes.len() {
+                for p in b.meshes[i].parts.iter().filter(|p| p.part_type == Part::LIGHTMAP_ONLY) {
+                    read += 1;
+                    quads += b.materials.get(p.material as usize).map_or(0, |m| m.name.contains("z_invis_lightquad") as usize);
+                }
+                if let Ok(Some(d)) = decode_mesh(&c, &b, i) { drawn += d.parts.len(); assert!(d.parts.iter().all(|p| p.part_type != Part::LIGHTMAP_ONLY)); }
+            }
+        }
+        assert!(read > 0 && quads == read && drawn > 500, "{read} lightmap-only parts, {quads} light quads, {drawn} drawn");
+    }
+}
