@@ -39,6 +39,7 @@ pub mod geometry;
 pub mod lightmaps;
 pub mod materials;
 pub mod gui;
+pub mod console;
 pub mod mvar;
 pub mod palette;
 pub mod edit;

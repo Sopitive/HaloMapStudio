@@ -557,7 +557,11 @@ pub fn blf_h3_mvar_chunk(data: &[u8]) -> Option<(&[u8], u16, u16)> {
 /// Is this file a Halo 3 map variant (BLF with an `mvar` chunk of major version 12)? Reads the
 /// chunk headers only; Reach (v31), Halo 4 (v50/51) and H2A (v52) files answer false.
 pub fn is_h3_variant(path: &Path) -> bool {
-    let Ok(data) = crate::mvar::read_expanded(path) else { return false };
+    let data = match crate::mvar::read_expanded(path) {
+        Ok(d) => d,
+        // an Xbox 360 one that cannot be converted: opening it says why
+        Err(e) => return e.kind() == std::io::ErrorKind::InvalidData,
+    };
     matches!(blf_h3_mvar_chunk(&data), Some((_, H3_MVAR_CHUNK_VERSION, _)))
 }
 
@@ -907,8 +911,8 @@ pub fn save_h3_variant(src: &Path, dst: &Path, v: &H3Variant, objects: &[H3Varia
 /// [`crate::h4::mvar::roundtrip_report`], so one verb can gate every title the same way.
 pub fn roundtrip_report(path: &Path, out: Option<&Path>) -> Result<String> {
     let raw = std::fs::read(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-    let data = crate::mvar::expand_blf_cmp(&raw);
-    let cmp_note = if data != raw { format!(" [source `_cmp`-compressed, {} B]", raw.len()) } else { String::new() };
+    let data = crate::mvar::read_expanded(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let cmp_note = if data != raw { format!(" [source compressed or from the Xbox 360, {} B]", raw.len()) } else { String::new() };
     let v = parse_h3_variant(path)?;
     let (body, major, _) = blf_h3_mvar_chunk(&data).ok_or_else(|| anyhow!("{}: no mvar chunk", path.display()))?;
     let re = rebuild_h3_file(&data, &v, &v.objects, None)?;

@@ -799,9 +799,14 @@ pub fn expand_blf_cmp(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `std::fs::read` + `_cmp` expansion: the form every reader/writer in this module works on.
+/// `std::fs::read` + `_cmp` expansion: the form every reader/writer in this module works on. A Halo 3
+/// variant from the Xbox 360 comes back as the file MCC would have (h3/console.rs). #h3-360
 pub fn read_expanded(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path).map(|d| expand_blf_cmp(&d))
+    let data = expand_blf_cmp(&std::fs::read(path)?);
+    match crate::h3::console::to_mcc(&data) {
+        Some(r) => r.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        None => Ok(data),
+    }
 }
 
 fn blf_mvar_payload(data: &[u8]) -> Option<Vec<u8>> {

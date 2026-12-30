@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.0 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.1 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -44,7 +44,23 @@
 <h1>Changelog</h1>
 <p class="lead">Release notes are published alongside each build on <a href="https://github.com/Sopitive/HaloMapStudio/releases">GitHub Releases</a>. This page summarises them.</p>
 
-<h2>v1.9.0 — 2026-12-30 <span class="tag">current</span></h2>
+<h2>v1.9.1 — 2026-12-30 <span class="tag">current</span></h2>
+<p><strong>Halo 3 map variants from the Xbox 360 now open. Variants downloaded from 2008-era sites used to be refused as "not a Halo 3 variant".</strong></p>
+
+<h3>Added</h3>
+<ul>
+  <li><strong>Halo 3 variants from the Xbox 360 open.</strong> They are in the console's own format, which HMS now converts as it opens the file: objects, positions, settings and deleted map objects are kept.</li>
+  <li><strong>Saving one writes the format MCC reads.</strong> Saving over the original replaces it with an MCC file, so keep a copy if you want the old one.</li>
+</ul>
+
+<h3>Known limitations</h3>
+<ul>
+  <li>Converted variants have been checked against the original files, but have not been tried in the game yet.</li>
+  <li>A variant made for an object list MCC does not have is refused, with the reason.</li>
+  <li>Files still inside an Xbox 360 save package are not supported.</li>
+</ul>
+
+<h2>v1.9.0 — 2026-12-30</h2>
 <p><strong>A big Halo 3 update. Maps look much closer to the game: the heavy bloom and the grain are gone. You can place objects that are not in the Forge palette, attach things to the map's own machinery, delete parts of the map Forge cannot touch, and hear sounds and see effects in the editor. Several bugs that lost objects, brought deleted ones back or set the wrong flag are fixed.</strong></p>
 <p class="note"><strong>Please check some older variants.</strong> The Halo 3 game mode boxes, the Reach and Halo 4 placement flags and the Reach teleporter passability boxes were wired to the wrong setting in earlier versions. Opening a file does not change it, but objects you set with those boxes will now show what they really have.</p>
 
@@ -422,7 +438,7 @@
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.9.0 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.1 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>
