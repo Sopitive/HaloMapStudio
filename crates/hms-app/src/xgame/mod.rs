@@ -17,7 +17,7 @@
 //!      to the matcher at run time, so the file is a CURATION layer, never a hard requirement.
 //!   3. [`convert`] - the CONVERTER. Reads a variant of any game into the game-neutral
 //!      [`convert::XObject`], maps each object through the table, re-centres the cloud inside the
-//!      target canvas, enforces the target palette's quotas / budget / slot cap and writes the
+//!      target canvas, enforces the variant's slot cap and writes the
 //!      result through the existing byte-exact encoder of the target game.
 //!
 //! AXES: every Halo engine here uses the same right-handed Z-up world-unit frame (`.mvar`
@@ -78,7 +78,7 @@ pub fn object_key(tag_path: &str, variant_name: &str, variant_sid: u32) -> Strin
 ///
 /// ```text
 /// <src.mvar> <reach|halo4|halo3> <canvas> [as <out.mvar>] [offset <x,y,z>] [yaw <deg>]
-///            [scale <s>] [keeporigin] [minconf exact|close|approximate] [noquota] [nobudget]
+///            [scale <s>] [keeporigin] [minconf exact|close|approximate]
 ///            [template <file.mvar>] [report] [bykind] [dry]
 /// ```
 ///
@@ -88,7 +88,7 @@ pub fn convert_cli(args: &[String]) -> Result<String, String> {
     use std::path::PathBuf;
     const USAGE: &str = "convertvariant <src.mvar> <reach|halo4|halo3> <canvas> [as <out.mvar>] \
                          [offset x,y,z] [yaw <deg>] [scale <s>] [keeporigin] \
-                         [minconf exact|close|approximate] [noquota] [nobudget] \
+                         [minconf exact|close|approximate] \
                          [template <file.mvar>] [report] [bykind] [dry]";
     let pos: Vec<&String> = args.iter().take_while(|a| !is_kw(a)).collect();
     if pos.len() < 3 { return Err(USAGE.into()); }
@@ -121,8 +121,7 @@ pub fn convert_cli(args: &[String]) -> Result<String, String> {
             "scale" => opt.layout_scale = next("a factor")?.parse().map_err(|_| "scale needs a number".to_string())?,
             "keeporigin" => opt.keep_origin = true,
             "minconf" => opt.min_confidence = table::Confidence::parse(&next("a confidence")?).ok_or("minconf: exact | close | approximate")?,
-            "noquota" => opt.enforce_quotas = false,
-            "nobudget" => opt.enforce_budget = false,
+            "noquota" | "nobudget" => {} // always so now; older scripts still say it
             "template" => opt.template = Some(PathBuf::from(next("a .mvar")?)),
             "report" | "full" => full = true,
             "bykind" => bykind = true,

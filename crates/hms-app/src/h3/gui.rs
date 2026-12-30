@@ -59,6 +59,9 @@ impl crate::App {
         self.h3_active = false;
         self.h3_scene = None;
         self.h3_edit = Default::default();
+        self.renderer.set_lens_flare_instances(Vec::new());
+        self.preview_renderer.set_lens_flare_instances(Vec::new());
+        self.preview_renderer.set_particle_meshes(Vec::new());
     }
 
     /// Start loading a Halo 3 cache on a worker thread. The Halo 4 state and the renderer's

@@ -149,13 +149,16 @@ pub struct PlacedObject {
 }
 
 /// MSB-first bit reader over the variant bitstream.
+#[derive(Clone)]
 struct BitReader<'a> {
     buf: &'a [u8],
     pos: usize, // bit position
+    /// The slots hold location names the way HMS wrote them up to 1.9.4 (see `has_old_names`).
+    old_names: bool,
 }
 impl<'a> BitReader<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self { buf, pos: 0, old_names: false }
     }
     fn bits(&mut self, n: u32) -> u64 {
         let mut r = 0u64;
@@ -1207,164 +1210,14 @@ pub fn parse_variant(path: &std::path::Path) -> Option<Variant> {
 
 fn parse_payload(payload: &[u8]) -> (u32, u32, Vec<String>, Vec<PlacedObject>) {
     let mut br = BitReader::new(payload);
-    let _type = br.bits(4);
-    let _file_len = br.u32_le();
-    for _ in 0..4 {
-        br.u64_le(); // Unk08/10/18/20
-    }
-    let activity = br.bits(3) as i32 - 1;
-    let game_mode = br.bits(3);
-    let _engine = br.bits(3);
-    let _hdr_mapid = br.bits(32);
-    let _engine_cat = br.bits(8);
-    skip_content_author(&mut br); // CreatedBy
-    skip_content_author(&mut br); // ModifiedBy
-    br.skip_widechar_stop(128); // Title
-    br.skip_widechar_stop(128); // Description
-    match _type as i64 - 1 {
-        3 | 4 => { br.bits(32); } // film: seconds
-        6 => { br.bits(8); } // game variant: icon-index
-        _ => {}
-    }
-    if activity == 2 {
-        br.u16_be(); // HopperId
-    }
-    if game_mode == 1 {
-        br.bits(8);
-        br.bits(2);
-        br.bits(2);
-        br.bits(8);
-        br.bits(32);
-    } else if game_mode == 2 {
-        br.bits(2);
-        br.bits(32);
-    }
-    let version = br.bits(8);
-    br.bits(64);
-    let num_quotas = br.bits(9) as u32; // number-of-placeable-object-quotas
-    let map_id = br.bits(32) as u32; // c_map_variant::m_map_id — the base/canvas map
-    br.bits(1); // built-in
-    br.bits(1); // built-from-xml
-    let bb = [
-        br.f32_be(), br.f32_be(), // Xmin Xmax
-        br.f32_be(), br.f32_be(), // Ymin Ymax
-        br.f32_be(), br.f32_be(), // Zmin Zmax
-    ];
-    let ext = [bb[1] - bb[0], bb[3] - bb[2], bb[5] - bb[4]];
-    br.bits(32); // BudgetMax
-    br.bits(32); // BudgetSpent
-    let labels = read_forge_labels(&mut br);
-    if version >= 32 {
-        br.bits_signed(32);
-        br.bits(16);
-        br.bits(16);
-        br.bits(64);
-    }
-
-    let axis = compute_axis_bits(21, ext);
+    let hi = parse_header(&mut br);
     let mut out = Vec::new();
-    for slot_idx in 0..651u16 {
-        if !br.flag() {
-            continue; // not present
-        }
-        let flags = br.bits(2) as u8;
-        let folder = if br.flag() { 0xFFFF } else { br.bits(8) as u16 };
-        let item = if br.flag() { 0xFF } else { br.bits(5) as u8 };
-
-        // Position (bbox-relative quantised). The in-bounds bool, then (out-of-bounds only) a
-        // bsp-index escape, then the 3-axis quantised point.
-        let in_bounds = br.flag();
-        let mut bsp_index = -1i32;
-        if !in_bounds {
-            if !br.flag() {
-                bsp_index = br.bits(2) as i32;
-            }
-        }
-        let dec = |br: &mut BitReader, i: usize| -> f32 {
-            let q = br.bits(axis[i]) as f32;
-            let range = [ext[0], ext[1], ext[2]][i];
-            let mn = [bb[0], bb[2], bb[4]][i];
-            (0.5 + q) * (range / (1u32 << axis[i]) as f32) + mn
-        };
-        let x = dec(&mut br, 0);
-        let y = dec(&mut br, 1);
-        let z = dec(&mut br, 2);
-
-        // Orientation: read_axes(forward_bits=14, up_bits=20). 1 bool (up-is-global);
-        // if not global, a 20-bit cube-face up vector; then a 14-bit yaw over [-π, π].
-        let up_is_global = br.flag();
-        let up_quant = if up_is_global { 0 } else { br.bits(20) as u32 };
-        let forward_angle_q = br.bits(14) as u32;
-        let spawn_rel = br.bits(10) as i32 - 1; // spawn-relative-to: parent slot index (-1 = none)
-
-        // ObjectExtra — boundary shape + its quantised (11-bit) size values.
-        let shape = br.bits(2) as u8;
-        let nvals = [0usize, 1, 3, 4][shape as usize];
-        let mut boundary = [0u16; 4];
-        for k in 0..nvals {
-            boundary[k] = br.bits(11) as u16;
-        }
-        let spawn_seq = br.bits_signed(8) as i32;
-        let respawn = br.bits(8) as u8;
-        let mp_type = br.bits(5);
-        let label_idx = if !br.flag() { br.bits(8) as u16 } else { 0xFFFF };
-        let placement = br.bits(8) as u8;
-        // team is read_integer(4) minus 1 (blf ref scenario_map_variant.ts): 0..7 = the 8 team
-        // colours (0=red,1=blue,…), 8 = neutral, raw 0 → -1 → TEAM_NONE.
-        let team = {
-            let r = br.bits(4) as i32 - 1;
-            if r < 0 { TEAM_NONE } else { r as u8 }
-        };
-        let color = if br.flag() { -1 } else { br.bits(3) as i32 };
-        let (mut weapon_clips, mut tele_channel, mut tele_passability, mut location_name) =
-            (0u8, 0u8, 0u8, 0xFFFFu16);
-        if mp_type == 1 {
-            weapon_clips = br.bits(8) as u8;
-        } else if (12..=14).contains(&mp_type) {
-            tele_channel = br.bits(5) as u8;
-            tele_passability = br.bits(5) as u8;
-        } else if mp_type == 19 {
-            // cached_type 19 (location): location_name_index is read_index(255,8) = 1 bool + (8 bits
-            // only when the flag is CLEAR), NOT an unconditional 8 bits (blf ref); a bare 8 would
-            // desync the bitstream for every object after a type-19 object.
-            if !br.flag() {
-                location_name = br.bits(8) as u16;
-            }
-        }
-
-        if folder != 0xFFFF && item != 0xFF {
-            let (fwd, up) = decode_orientation(up_is_global, up_quant, forward_angle_q);
-            out.push(PlacedObject {
-                folder,
-                item,
-                pos: [x, y, z],
-                team,
-                color,
-                fwd,
-                up,
-                up_is_global,
-                up_quant,
-                forward_angle_q,
-                spawn_seq,
-                respawn,
-                cached_type: mp_type as u8,
-                label_idx,
-                placement,
-                boundary_shape: shape,
-                flags,
-                in_bounds,
-                bsp_index,
-                spawn_rel,
-                slot: slot_idx,
-                boundary,
-                weapon_clips,
-                tele_channel,
-                tele_passability,
-                location_name,
-            });
-        }
+    for slot in 0..651u16 {
+        let Some(mut o) = read_slot(&mut br, hi.axis, hi.bb, hi.ext) else { continue };
+        o.slot = slot;
+        if o.folder != 0xFFFF && o.item != 0xFF { out.push(o); }
     }
-    (map_id, num_quotas, labels, out)
+    (hi.map_id, hi.num_quotas, hi.labels, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,6 +1540,7 @@ fn parse_header(br: &mut BitReader) -> HeaderInfo {
         None
     };
     let axis = compute_axis_bits(21, ext);
+    br.old_names = has_old_names(br, axis, bb, ext, num_quotas as usize);
     HeaderInfo {
         num_quotas,
         bb, ext, axis, author, editor, created, modified, title, description,
@@ -1698,8 +1552,28 @@ fn parse_header(br: &mut BitReader) -> HeaderInfo {
     }
 }
 
-/// Read ONE object slot (present flag + all fields). Returns `None` for an absent slot. Mirrors
-/// `parse_payload`'s per-slot reads exactly — the symmetric counterpart of `write_slot`. Note a
+/// Did HMS 1.9.4 or older write this file's location names? It put a flag in front of the 8 bits, one
+/// bit the game does not have, so everything after a named location was misread: objects went missing
+/// and junk ones appeared. `br` stands at the first slot. The table after the slots says how many
+/// objects of each item were placed, so the reading that agrees with it better is the right one.
+fn has_old_names(br: &BitReader, axis: [u32; 3], bb: [f32; 6], ext: [f32; 3], num_quotas: usize) -> bool {
+    let wrong = |old_names: bool| -> (usize, bool) {
+        let mut r = br.clone();
+        r.old_names = old_names;
+        let (mut placed, mut named) = ([0u32; 256], false);
+        for o in (0..651).filter_map(|_| read_slot(&mut r, axis, bb, ext)) {
+            named |= o.cached_type == 19;
+            if o.folder != 0xFFFF && o.item != 0xFF { placed[o.folder as usize] += 1; }
+        }
+        let n = (0..num_quotas.min(256)).filter(|&i| { r.bits(16); r.bits(8) != placed[i].min(255) as u64 }).count();
+        (n, named)
+    };
+    let (game, named) = wrong(false);
+    named && game > 0 && wrong(true).0 < game
+}
+
+/// Read ONE object slot (present flag + all fields). Returns `None` for an absent slot. The
+/// symmetric counterpart of `write_slot`. Note a
 /// PRESENT slot may still be "empty" (folder=0xFFFF / item=0xFF); such slots are re-emitted
 /// verbatim but never enumerated as real objects.
 fn read_slot(br: &mut BitReader, axis: [u32; 3], bb: [f32; 6], ext: [f32; 3]) -> Option<PlacedObject> {
@@ -1749,8 +1623,13 @@ fn read_slot(br: &mut BitReader, axis: [u32; 3], bb: [f32; 6], ext: [f32; 3]) ->
     } else if (12..=14).contains(&mp_type) {
         tele_channel = br.bits(5) as u8;
         tele_passability = br.bits(5) as u8;
-    } else if mp_type == 19 && !br.flag() {
-        location_name = br.bits(8) as u16;
+    } else if mp_type == 19 {
+        // a plain 8 bits, one more than the index, 0 = none (haloreach.dll 0x18006FA9C)
+        if !br.old_names {
+            location_name = (br.bits(8) as u16).wrapping_sub(1);
+        } else if !br.flag() {
+            location_name = br.bits(8) as u16;
+        }
     }
     let (fwd, up) = decode_orientation(up_is_global, up_quant, forward_angle_q);
     Some(PlacedObject {
@@ -1837,12 +1716,7 @@ fn write_slot(w: &mut BitWriter, slot: Option<&PlacedObject>, axis: [u32; 3], bb
         w.bits(5, o.tele_channel as u64);
         w.bits(5, o.tele_passability as u64);
     } else if mp == 19 {
-        if o.location_name == 0xFFFF {
-            w.flag(true);
-        } else {
-            w.flag(false);
-            w.bits(8, o.location_name as u64);
-        }
+        w.bits(8, o.location_name.wrapping_add(1) as u64 & 0xFF);
     }
 }
 
@@ -2581,6 +2455,53 @@ mod tests {
             }
         }
         assert!(checked > 0, "gate proved nothing");
+    }
+
+    /// A named location's name is a plain 8 bits (index + 1, 0 = none). HMS up to 1.9.4 put a flag in
+    /// front, losing its place in every slot after one; files it saved that way still open whole.
+    #[test]
+    fn named_locations_do_not_shift_the_slots_after_them() {
+        const N: usize = 40;
+        let mut checked = 0;
+        for p in sample_mvars() {
+            let Some(payload) = std::fs::read(&p).ok().and_then(|d| blf_mvar_payload(&d)) else { continue };
+            if payload.len() * 8 < 229408 { continue }
+            let mut objs = parse_payload(&payload).3;
+            if objs.len() < N { continue }
+            objs.truncate(N);
+            for (i, name) in [(5, 5u16), (9, 0xFFFF), (20, 254), (21, 0)] { objs[i].cached_type = 19; objs[i].location_name = name; }
+            let same = |pl: &[u8], what: &str| {
+                let back = parse_payload(pl).3;
+                assert_eq!(back.len(), N, "{p:?} {what}");
+                for (i, (a, b)) in objs.iter().zip(&back).enumerate() {
+                    assert_eq!((a.folder, a.item, a.cached_type, a.location_name, a.up_quant, a.team), (b.folder, b.item, b.cached_type, b.location_name, b.up_quant, b.team), "{p:?} {what} object {i}");
+                }
+            };
+            let good = encode_payload_objects(&payload, &objs, None).0;
+            same(&good, "as the game writes it");
+            // the same variant as HMS 1.9.4 wrote it
+            let mut r = BitReader::new(&good);
+            let hi = parse_header(&mut r);
+            assert!(!r.old_names);
+            let mut w = BitWriter::new();
+            w.copy_bits(&good, 0, r.pos);
+            for i in 0..651 {
+                let at = r.pos;
+                let o = read_slot(&mut r, hi.axis, hi.bb, hi.ext);
+                if o.is_some_and(|o| o.cached_type == 19) {
+                    w.copy_bits(&good, at, r.pos - 8 - at);
+                    w.flag(objs[i].location_name == 0xFFFF);
+                    if objs[i].location_name != 0xFFFF { w.bits(8, objs[i].location_name as u64); }
+                } else { w.copy_bits(&good, at, r.pos - at); }
+            }
+            w.copy_bits(&good, r.pos, 24 * hi.num_quotas as usize);
+            let old = w.into_padded(229408);
+            same(&old, "as HMS 1.9.4 wrote it");
+            // and a save repairs it
+            assert!(encode_payload_objects(&old, &objs, None).0 == good, "{p:?}: the save did not repair the file");
+            checked += 1;
+        }
+        assert!(checked > 0, "no sample variant");
     }
 
     /// The quota table's "placed on map" byte must always equal the number of objects of

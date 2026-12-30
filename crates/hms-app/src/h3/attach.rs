@@ -233,13 +233,27 @@ pub fn variant_attachments(c: &H3Cache, obje: usize, variant: Option<usize>) -> 
 /// MODEL-space frame of marker group `sid` of render model `mode` (node chain default pose x
 /// marker local). None when the model has no group of that name.
 pub fn marker_frame(c: &H3Cache, mode: usize, sid: u32) -> Option<Mat4> {
+    let (mm, _, om) = marker_group(c, mode, sid)?;
+    frame_at(c, mm, om)
+}
+
+/// Every marker of the group, as `marker_frame` gives the first.
+pub fn marker_frames(c: &H3Cache, mode: usize, sid: u32) -> Vec<Mat4> {
+    marker_group(c, mode, sid).map_or(Vec::new(), |(mm, n, om)| (0..n.min(16)).filter_map(|i| frame_at(c, mm, om + i * MARKER_ELEM)).collect())
+}
+
+/// (model meta, marker count, first marker) of a marker group.
+fn marker_group(c: &H3Cache, mode: usize, sid: u32) -> Option<(usize, usize, usize)> {
     if sid == 0 || sid == 0xFFFF_FFFF { return None; }
-    let d = c.data();
     let mm = c.tag_meta(mode)?;
     let (ng, og) = c.block(mm + OFF_MODE_MARKER_GROUPS)?;
-    let gi = (0..ng.min(4096)).find(|&i| d.u32_at(og + i * MARKER_GROUP_ELEM) == sid)?;
+    let gi = (0..ng.min(4096)).find(|&i| c.data().u32_at(og + i * MARKER_GROUP_ELEM) == sid)?;
     let (nm, om) = c.block(og + gi * MARKER_GROUP_ELEM + 4)?;
-    if nm == 0 { return None; }
+    (nm > 0).then_some((mm, nm, om))
+}
+
+fn frame_at(c: &H3Cache, mm: usize, om: usize) -> Option<Mat4> {
+    let d = c.data();
     let f = |o: usize| d.f32_at(o);
     let mpos = Vec3::new(f(om + 4), f(om + 8), f(om + 12));
     let mrot = Quat::from_xyzw(f(om + 0x10), f(om + 0x14), f(om + 0x18), f(om + 0x1C));

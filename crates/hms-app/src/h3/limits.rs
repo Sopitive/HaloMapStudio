@@ -154,7 +154,7 @@ impl crate::App {
     pub(crate) fn h3_rows_limits(&self, ui: &mut egui::Ui, datum: u32, m: &crate::ObjMeta) {
         if m.placement & MP_NOT_AT_START != 0 && m.respawn == 0 {
             ui.label("");
-            ui.small("Not placed at start and respawn time 0: it will never appear.");
+            crate::h3::app::grid_note(ui, "Not placed at start and respawn time 0: it will never appear.");
             ui.end_row();
         }
         let Ok(def) = self.h3_limited_item(datum) else { return };

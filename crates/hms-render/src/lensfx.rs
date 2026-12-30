@@ -20,6 +20,15 @@
 //!     bitmap, w/h on y for a wide one); rotation = rotation offset (+ screen angle when bit0).
 //!   * pixel: out = modulation * pow(tex.g, tint_power) + tex * tint; brightness = curve value x
 //!     f x ILLUM_EXPOSURE; additive One/One into the HDR scene.
+//!
+//! Halo 3 (`LensFlareDef::h3`; halo3.dll sub_180296A74 render, lens_flare_evaluate_parameters, the shipped
+//! LensFlareVS / LensFlarePS) is the older form of the same thing. What differs:
+//!   * the transition runs twice for every reflection drawn so far, so later ones fade sooner; a corona
+//!     that shows 5 % or less is off; the box's fraction is measured against a fixed 5 px grid
+//!   * the sprite is scaled first and then turned clockwise, `rotate from centre` from straight up
+//!   * each reflection may bring its own bitmap and x / y scale
+//!   * `legacy_h3_flares` sprites (reflection flag b12) are read transposed, and their highlight is
+//!     tex * pow(tex, tint_power) instead of pow(tex.g, tint_power)
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
 use glam::{Mat4, Vec3};
@@ -41,10 +50,24 @@ pub struct LensFlareReflection {
     pub modulation: f32,
     pub tint: [f32; 3],
     pub tint_power: f32,
+    /// Sprite scale along its own x / y (Halo 3).
+    pub scale: [f32; 2],
+    /// `legacy_h3_flares` (Halo 3 reflection flag b12).
+    pub legacy: bool,
+    /// This reflection's own sprite; None = the flare's.
+    pub sprite: Option<LensSprite>,
+}
+
+/// A sprite texture with its size, and whether its curve needs pow 2.2.
+#[derive(Clone, Debug)]
+pub struct LensSprite {
+    pub tex: Arc<(wgpu::TextureView, wgpu::Texture)>,
+    pub size: (u32, u32),
+    pub gamma: bool,
 }
 
 /// A decoded `lens` tag + its uploaded sprite bitmap.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LensFlareDef {
     pub tag: u32,
     pub falloff_angle: f32,
@@ -69,6 +92,10 @@ pub struct LensFlareDef {
     /// sprites are Linear-curve (curve 3) and are sampled raw.
     pub gamma: bool,
     pub reflections: Vec<LensFlareReflection>,
+    /// The reflection whose size is the occlusion box's (Reach: the first).
+    pub corona: usize,
+    /// Halo 3's law instead of Reach's (module doc).
+    pub h3: bool,
 }
 
 /// A placed lens flare: a decoded def + its sprite texture at a world position/orientation.
@@ -100,9 +127,10 @@ struct LensVertex {
     box_z: f32,           // corona (offset) NDC depth for the visibility test
     falloff_fn: f32,      // transition LUT index (0..7); 8 = no occlusion test
     occl_scale: f32,      // 1 = radius scaled by the occlusion factor (reflection flag b2)
-    gamma: f32,           // 1 = bitmap needs pow 2.2
+    gamma: f32,           // 1 = bitmap needs pow 2.2; + 2 = legacy_h3_flares
+    occl_law: [f32; 2],   // Halo 3: how often the transition runs, fraction gain; (0, 0) = Reach
 }
-const LENS_VERTEX_FLOATS: usize = 20;
+const LENS_VERTEX_FLOATS: usize = 22;
 
 const WGSL: &str = r#"
 struct Camera { view_proj: mat4x4<f32>, cam_pos: vec4<f32>, time: vec4<f32>, inv_view_proj: mat4x4<f32> };
@@ -145,7 +173,8 @@ fn transition(fn_idx: f32, x: f32) -> f32 {
 // Occlusion query stand-in: fraction of an 8x8 grid over the corona's screen box whose opaque
 // scene depth is not in front of the (viewer-offset) corona. Off-screen taps are not counted
 // (the engine clamps the box to the viewport and counts only rendered pixels).
-fn occlusion(box_centre: vec2<f32>, box_half: vec2<f32>, z: f32) -> f32 {
+// Halo 3 does count them: a corona sliding off the screen fades.
+fn occlusion(box_centre: vec2<f32>, box_half: vec2<f32>, z: f32, h3: bool) -> f32 {
     let dims = vec2<f32>(textureDimensions(scene_depth));
     var vis = 0.0;
     var tot = 0.0;
@@ -153,7 +182,7 @@ fn occlusion(box_centre: vec2<f32>, box_half: vec2<f32>, z: f32) -> f32 {
         for (var i = 0; i < 8; i = i + 1) {
             let f = (vec2<f32>(f32(i), f32(j)) + 0.5) / 8.0 * 2.0 - 1.0;
             let ndc = box_centre + f * box_half;
-            if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) { continue; }
+            if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) { if (h3) { tot = tot + 1.0; } continue; }
             let px = vec2<i32>((vec2<f32>(ndc.x, -ndc.y) * 0.5 + 0.5) * dims);
             let d = textureLoad(scene_depth, clamp(px, vec2<i32>(0), vec2<i32>(dims) - 1), 0);
             tot = tot + 1.0;
@@ -177,10 +206,21 @@ fn vs(
     @location(3) color: vec3<f32>, @location(4) brightness: f32, @location(5) modulation: f32,
     @location(6) tint_power: f32, @location(7) box_centre: vec2<f32>, @location(8) box_half: vec2<f32>,
     @location(9) box_z: f32, @location(10) falloff_fn: f32, @location(11) occl_scale: f32, @location(12) gamma: f32,
+    @location(13) occl_law: vec2<f32>,
 ) -> VOut {
     var o: VOut;
     var occ = 1.0;
-    if (falloff_fn < 7.5) { occ = transition(falloff_fn, occlusion(box_centre, box_half, box_z)); }
+    if (falloff_fn < 7.5) {
+        let h3 = occl_law.x > 0.5;
+        occ = occlusion(box_centre, box_half, box_z, h3);
+        if (h3) {
+            occ = min(occ * occl_law.y, 1.0);
+            if (occ <= 0.05) { occ = 0.0; }
+            // 32 passes settle every curve; the fixed bound keeps the loop short
+            for (var k = 1; k < i32(min(occl_law.x, 32.0) + 0.5); k = k + 1) { occ = transition(falloff_fn, occ); }
+        }
+        occ = transition(falloff_fn, occ);
+    }
     var s = 1.0;
     if (occl_scale > 0.5) { s = clamp(occ * 0.5 + 0.5, 0.0, 1.0); }
     var p = centre + offset * s;
@@ -195,10 +235,12 @@ fn vs(
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     var tex = textureSample(flare_tex, flare_samp, i.uv);
-    if (i.params.w > 0.5) { tex = vec4<f32>(pow(tex.rgb, vec3<f32>(2.2)), tex.a); }
-    // HREK lens_flare.hlsl default_ps
-    let nth = pow(max(tex.g, 0.00001), i.params.z);
-    let out_color = i.params.y * vec3<f32>(nth) + tex.rgb * i.col;
+    let legacy = i.params.w > 1.5;
+    if (i.params.w - select(0.0, 2.0, legacy) > 0.5) { tex = vec4<f32>(pow(tex.rgb, vec3<f32>(2.2)), tex.a); }
+    // HREK lens_flare.hlsl default_ps; Halo 3's LensFlarePS has the legacy branch
+    var nth = vec3<f32>(pow(max(tex.g, 0.00001), i.params.z));
+    if (legacy) { nth = tex.rgb * pow(max(tex.rgb, vec3<f32>(0.00001)), vec3<f32>(i.params.z)); }
+    let out_color = i.params.y * nth + tex.rgb * i.col;
     let brightness = i.params.x * illum_scale_now();
     return vec4<f32>(out_color * brightness, 1.0);
 }
@@ -311,6 +353,7 @@ impl LensFx {
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 68, shader_location: 10 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 72, shader_location: 11 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 76, shader_location: 12 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 80, shader_location: 13 },
         ];
         let vbl = wgpu::VertexBufferLayout {
             array_stride: (LENS_VERTEX_FLOATS * 4) as u64,
@@ -379,7 +422,7 @@ impl LensFx {
         let gain: f32 = std::env::var("HMS_LENSFX_GAIN").ok().and_then(|v| v.parse().ok()).filter(|g: &f32| g.is_finite() && *g > 0.0).unwrap_or(1.0);
         for inst in &self.instances {
             let def = &*inst.def;
-            let Some(corona) = def.reflections.first() else { continue };
+            let Some(corona) = def.reflections.get(def.corona) else { continue };
             let delta = inst.pos - cam_pos;
             let depth = delta.dot(cam_fwd);
             if !(depth > 0.001) { continue; }
@@ -395,10 +438,13 @@ impl LensFx {
             }
             if f <= 0.0 { continue; }
             // bitmap aspect (engine: integer h/w on x for a tall sprite, w/h on y for a wide one)
-            let (mut ax, mut ay) = (1.0f32, 1.0f32);
-            if def.tex_w > 0 && def.tex_h > 0 {
-                if def.tex_h > def.tex_w { ax = (def.tex_h / def.tex_w) as f32; } else if def.tex_w > def.tex_h { ay = (def.tex_w / def.tex_h) as f32; }
-            }
+            let aspect = |(w, h): (u32, u32)| match (w, h) {
+                (0, _) | (_, 0) => [1.0, 1.0],
+                _ if h > w => [(h / w) as f32, 1.0],
+                _ => [1.0, (w / h) as f32],
+            };
+            // Halo 3's occlusion box leaves the bitmap's shape out
+            let [ax, ay] = if def.h3 { [1.0, 1.0] } else { aspect((def.tex_w, def.tex_h)) };
             // corona projection + occlusion box (offset toward the viewer / along the marker forward)
             let occ_dir = match def.occl_dir { 0 => to_cam, 1 => inst.fwd, _ => Vec3::ZERO };
             let occ_pos = inst.pos + occ_dir * def.occl_offset;
@@ -414,7 +460,8 @@ impl LensFx {
             let (sx, sy) = (p00 / cc.w * ax, p11 / cc.w * ay);
             let px_w = sx * 0.5 * w;
             let px_h = sy * 0.5 * h;
-            let t = sat((2.0 * px_w + 2.0 * px_h) / 600.0);
+            // Halo 3 measures the size on screen without the projection's zoom
+            let t = if def.h3 { sat((w + h) / cc.w / 600.0) } else { sat((2.0 * px_w + 2.0 * px_h) / 600.0) };
             let inner = if def.flags & 0x10 != 0 { def.occl_inner } else { (1.0 - t) * (1.0 - def.occl_inner) + def.occl_inner };
             let box_r = corona_r * inner;
             let box_half = [(sx * box_r).min(1.0), (sy * box_r).min(1.0)];
@@ -423,11 +470,15 @@ impl LensFx {
             let falloff_fn = if def.flags & 0x2 != 0 || no_occ { 8.0 } else { def.falloff_fn.min(7) as f32 };
             let screen_angle = corona_ndc[1].atan2(corona_ndc[0]);
             let mirror = cam_fwd * depth - delta; // reflection axis: rpos = pos + axis_offset * 2 * mirror
-            let bi = match batches.iter().position(|(t, _)| Arc::ptr_eq(t, &inst.tex)) {
-                Some(i) => i,
-                None => { batches.push((inst.tex.clone(), Vec::new())); batches.len() - 1 }
-            };
-            for r in &def.reflections {
+            // Halo 3 divides the visible pixels by 10 r^2 (w/2)(h/2) / depth^2 at its own field of view
+            // (tan 0.3796), where the box really covers 4 r^2 P00 P11 (w/2)(h/2) / depth^2
+            let h3_gain = 0.4 * p00 / p11 / (0.379_601_66f32.tan() * 0.379_601_66f32.tan());
+            for (ri, r) in def.reflections.iter().enumerate() {
+                let (tex, shape, gamma) = match &r.sprite { Some(s) => (&s.tex, aspect(s.size), s.gamma), None => (&inst.tex, aspect((def.tex_w, def.tex_h)), def.gamma) };
+                let bi = match batches.iter().position(|(t, _)| Arc::ptr_eq(t, tex)) {
+                    Some(i) => i,
+                    None => { batches.push((tex.clone(), Vec::new())); batches.len() - 1 }
+                };
                 let rpos = inst.pos + mirror * (2.0 * r.axis_offset);
                 let cr = vp * rpos.extend(1.0);
                 if cr.w <= 0.0 { continue; }
@@ -437,19 +488,23 @@ impl LensFx {
                 let bright = r.brightness * f * gain;
                 if radius <= 0.0 || bright <= 0.0 { continue; }
                 let mut rot = r.rotation_offset;
-                if r.flags & 1 != 0 { rot += screen_angle; }
-                let (hx, hy) = (p00 / cr.w * ax * radius, p11 / cr.w * ay * radius);
+                // Halo 3 turns clockwise, from straight up, in view space
+                if r.flags & 1 != 0 { rot += if def.h3 { (corona_ndc[0] / p00).atan2(corona_ndc[1] / p11) } else { screen_angle }; }
+                let (kx, ky) = (shape[0] * r.scale[0], shape[1] * r.scale[1]);
+                let (hx, hy) = if def.h3 { (p00 / cr.w * radius, p11 / cr.w * radius) } else { (p00 / cr.w * kx * radius, p11 / cr.w * ky * radius) };
                 let col = if r.flags & 0x10 != 0 { r.tint } else { [r.tint[0] * inst.color[0], r.tint[1] * inst.color[1], r.tint[2] * inst.color[2]] };
                 let (s, c) = rot.sin_cos();
                 let corner = |x: f32, y: f32| -> [f32; LENS_VERTEX_FLOATS] {
                     // HREK lens_flare.hlsl: rotate the unit corner, then the anisotropic screen scale
-                    let rx = x * c - y * s;
-                    let ry = x * s + y * c;
+                    let (rx, ry) = if def.h3 { (x * kx * c + y * ky * s, y * ky * c - x * kx * s) } else { (x * c - y * s, x * s + y * c) };
+                    let (u, v) = (x * 0.5 + 0.5, y * 0.5 + 0.5);
+                    let (u, v) = if r.legacy { (v, u) } else if def.h3 { (u, 1.0 - v) } else { (u, v) };
                     [
-                        centre[0], centre[1], rx * hx, ry * hy, x * 0.5 + 0.5, y * 0.5 + 0.5,
+                        centre[0], centre[1], rx * hx, ry * hy, u, v,
                         col[0], col[1], col[2], bright, r.modulation, r.tint_power,
                         box_centre[0], box_centre[1], box_half[0], box_half[1], box_z, falloff_fn,
-                        if r.flags & 4 != 0 { 1.0 } else { 0.0 }, if def.gamma { 1.0 } else { 0.0 },
+                        if r.flags & 4 != 0 { 1.0 } else { 0.0 }, gamma as u32 as f32 + if r.legacy { 2.0 } else { 0.0 },
+                        if def.h3 { 2.0 * (ri + 1) as f32 } else { 0.0 }, h3_gain,
                     ]
                 };
                 let v = &mut batches[bi].1;

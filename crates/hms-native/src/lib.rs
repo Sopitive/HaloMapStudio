@@ -1479,30 +1479,10 @@ impl NativeDll {
 
     /// Enumerate the scenario's forge PALETTE statically (no live game) — the object
     /// TYPES a forge session could place. Returns (palette_index, object_tag, name).
-    /// ZH_ScnrForgePaletteEntry is 148B: tagShortId@20, entryName@64[40], variantNameSid@144.
-    /// STRIDE MUST match the native struct — a mismatch misaligns every entry after the first,
-    /// corrupting the palette-name classification (kill/safe/hill colours). Keep in sync with
-    /// `scnr_forge_palette_full`.
+    /// Empty entry slots are left out; `scnr_forge_palette_full` keeps them.
     pub fn scnr_forge_palette(&self, cache: CacheHandle, scnr_tag: u32) -> Vec<(u32, u32, String)> {
-        let Some(f) = self.scnr_forge_palette else { return Vec::new() };
-        const STRIDE: usize = 148;
-        const CAP: u32 = 512;
-        let mut buf = vec![0u8; STRIDE * CAP as usize];
-        let n = unsafe { f(cache.0, scnr_tag, buf.as_mut_ptr(), CAP) };
-        let n = (n as usize).min(CAP as usize);
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let o = i * STRIDE;
-            let pidx = u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-            let tag = u32::from_le_bytes([buf[o + 20], buf[o + 21], buf[o + 22], buf[o + 23]]);
-            let name_bytes = &buf[o + 64..o + 104];
-            let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(40);
-            let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
-            if tag != 0 && tag != 0xFFFF_FFFF {
-                out.push((pidx, tag, name));
-            }
-        }
-        out
+        let rows = self.scnr_forge_palette_full(cache, scnr_tag).into_iter();
+        rows.filter(|e| e.tag_short != 0 && e.tag_short != 0xFFFF_FFFF).map(|e| (e.palette_index, e.tag_short, e.name)).collect()
     }
 
     /// Full sandbox forge palette with the (paletteIndex, entryWithinPalette,
@@ -1513,10 +1493,10 @@ impl NativeDll {
     pub fn scnr_forge_palette_full(&self, cache: CacheHandle, scnr_tag: u32) -> Vec<ForgePaletteEntry> {
         let Some(f) = self.scnr_forge_palette else { return Vec::new() };
         const STRIDE: usize = 148; // includes variantNameSid@144
-        const CAP: u32 = 1024;
-        let mut buf = vec![0u8; STRIDE * CAP as usize];
-        let n = unsafe { f(cache.0, scnr_tag, buf.as_mut_ptr(), CAP) };
-        let n = (n as usize).min(CAP as usize);
+        // a first call without a buffer counts the rows
+        let cap = unsafe { f(cache.0, scnr_tag, std::ptr::null_mut(), 0) };
+        let mut buf = vec![0u8; STRIDE * cap as usize];
+        let n = unsafe { f(cache.0, scnr_tag, buf.as_mut_ptr(), cap) }.min(cap) as usize;
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {

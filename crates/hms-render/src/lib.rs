@@ -22,7 +22,7 @@ pub mod rtgi;
 mod rtgi_gpu_tests; // the probe update run on a software (llvmpipe) adapter: no GPU, no window
 pub mod engine_gi; // the engine's lighting radiometry (sky list SH, dual-vMF fit, bounce source) as pure functions
 pub mod lensfx;
-pub use lensfx::{LensFlareDef, LensFlareInstance, LensFlareReflection};
+pub use lensfx::{LensFlareDef, LensFlareInstance, LensFlareReflection, LensSprite};
 pub use bake::{BakeLayer, DetailBaker};
 pub use mesh::memprof;
 // #gpu-build  Upload-path profiling counters, exported beside `memprof` for the same reason:

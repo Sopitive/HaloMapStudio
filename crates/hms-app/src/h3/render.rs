@@ -114,6 +114,9 @@ pub fn headless_run(map_path: &str, out: &str, w: u32, h: u32) -> Result<()> {
         let m = fx.build(&loaded.cache, &sites, super::effects::View::of(&cam), t, renderer.mesh_renderer(), &device, &queue);
         logln!("h3 effects: {} live particles in {} batches", fx.live, m.len());
         renderer.set_particle_meshes(m);
+        let flares = fx.flares(&loaded.cache, &sites, t, &device, &queue);
+        logln!("h3 lens flares: {}", flares.len());
+        renderer.set_lens_flare_instances(flares);
     }
     // the hidden blocks' physics hulls, as the editor overlays them. #h3-phys
     if let Some(v) = loaded.variant.as_ref().filter(|_| crate::physics_outlines::env_show_physics_outlines()) {

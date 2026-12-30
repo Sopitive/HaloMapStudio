@@ -32,7 +32,8 @@
 //       uint32_t maxCount);                    // returns entries written (or
 //                                              // total available when outEntries=null)
 //
-// Caps: 512 entries (matches the runtime ForgePaletteSnapshot kMaxEntries).
+// No cap on the palette's size: modded maps have far larger ones than stock, and a row left out
+// shifts or empties every map variant object that names it. Blocks are bounded by the file.
 // =============================================================================
 
 #include "pch.h"
@@ -58,10 +59,7 @@ constexpr int    SCNR_VARIANT_NAME_OFFSET  = 0x00;
 constexpr int    SCNR_VARIANT_TAGREF_OFFSET = 0x04;
 
 // Sanity caps - defend against garbage tagblock descriptors.
-constexpr int    PALETTE_COUNT_SANITY      = 64;
-constexpr int    ENTRY_COUNT_SANITY        = 1024;
-constexpr int    VARIANT_COUNT_SANITY      = 32;
-constexpr uint32_t TOTAL_ENTRY_CAP         = 1024;
+constexpr int    BLOCK_COUNT_SANITY        = 0x10000;
 
 constexpr const char* TC_SCNR = "scnr";
 
@@ -123,7 +121,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall ZH_SCNR_EnumerateForgePalett
 
     // Top-level palette tagblock @ scnr+0x228.
     TagBlockRef paletteBlock = ReadTagBlock(scnrMeta + SCNR_FORGE_PALETTE_OFFSET);
-    if (paletteBlock.count <= 0 || paletteBlock.count > PALETTE_COUNT_SANITY)
+    if (paletteBlock.count <= 0 || paletteBlock.count > BLOCK_COUNT_SANITY)
         return 0;
     int64_t paletteArrOff = TagMetaFileOff(cache, paletteBlock.pointer);
     if (paletteArrOff < 0) return 0;
@@ -135,8 +133,6 @@ extern "C" __declspec(dllexport) uint32_t __stdcall ZH_SCNR_EnumerateForgePalett
 
     for (int p = 0; p < paletteBlock.count; ++p)
     {
-        if (written >= TOTAL_ENTRY_CAP) break;
-
         const uint8_t* palette = paletteArr + (size_t)p * SCNR_PALETTE_STRIDE;
         uint32_t paletteNameSid = RU32(palette + SCNR_PALETTE_NAME_OFFSET);
 
@@ -144,7 +140,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall ZH_SCNR_EnumerateForgePalett
         CopyResolvedString(cache, paletteNameSid, paletteNameBuf, sizeof(paletteNameBuf));
 
         TagBlockRef entryBlock = ReadTagBlock(palette + SCNR_PALETTE_ENTRIES_OFFSET);
-        if (entryBlock.count <= 0 || entryBlock.count > ENTRY_COUNT_SANITY) continue;
+        if (entryBlock.count <= 0 || entryBlock.count > BLOCK_COUNT_SANITY) continue;
         int64_t entryArrOff = TagMetaFileOff(cache, entryBlock.pointer);
         if (entryArrOff < 0) continue;
         if ((size_t)entryArrOff + (size_t)entryBlock.count * SCNR_ENTRY_STRIDE > cache->size)
@@ -153,8 +149,6 @@ extern "C" __declspec(dllexport) uint32_t __stdcall ZH_SCNR_EnumerateForgePalett
 
         for (int e = 0; e < entryBlock.count; ++e)
         {
-            if (written >= TOTAL_ENTRY_CAP) break;
-
             const uint8_t* entry = entryArr + (size_t)e * SCNR_ENTRY_STRIDE;
             uint32_t entryNameSid = RU32(entry + SCNR_ENTRY_NAME_OFFSET);
 
@@ -167,7 +161,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall ZH_SCNR_EnumerateForgePalett
             // flat index shifts and high-index objects resolve to the wrong type (or vanish).
             int emittedForEntry = 0;
             TagBlockRef variantBlock = ReadTagBlock(entry + SCNR_ENTRY_VARIANTS_OFFSET);
-            int64_t variantArrOff = (variantBlock.count > 0 && variantBlock.count <= VARIANT_COUNT_SANITY)
+            int64_t variantArrOff = (variantBlock.count > 0 && variantBlock.count <= BLOCK_COUNT_SANITY)
                 ? TagMetaFileOff(cache, variantBlock.pointer) : -1;
             bool variantsOk = variantArrOff >= 0 &&
                 (size_t)variantArrOff + (size_t)variantBlock.count * SCNR_VARIANT_STRIDE <= cache->size;
@@ -176,8 +170,6 @@ extern "C" __declspec(dllexport) uint32_t __stdcall ZH_SCNR_EnumerateForgePalett
                 const uint8_t* variantArr = cache->base + variantArrOff;
                 for (int v = 0; v < variantBlock.count; ++v)
                 {
-                    if (written >= TOTAL_ENTRY_CAP) break;
-
                     const uint8_t* variant = variantArr + (size_t)v * SCNR_VARIANT_STRIDE;
                     uint32_t variantNameSid = RU32(variant + SCNR_VARIANT_NAME_OFFSET);
 
@@ -214,7 +206,7 @@ extern "C" __declspec(dllexport) uint32_t __stdcall ZH_SCNR_EnumerateForgePalett
             }
             // Placeholder row so the entry SLOT is preserved in the flat index even when it
             // has no renderable variant (tagShortId 0 -> caller skips rendering it).
-            if (emittedForEntry == 0 && written < TOTAL_ENTRY_CAP)
+            if (emittedForEntry == 0)
             {
                 if (outEntries != nullptr && written < maxCount)
                 {

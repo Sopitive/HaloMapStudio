@@ -12,7 +12,7 @@ second bullet.
 
 ## not yet released
 
-1.9.4 is the previous release; its entries are in `docs/changelog.html`.
+1.9.5 is the previous release; its entries are in `docs/changelog.html`.
 
 ---
 

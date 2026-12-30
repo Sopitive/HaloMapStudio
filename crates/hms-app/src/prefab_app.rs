@@ -450,8 +450,6 @@ pub struct PrefabUi {
     pub yaw_deg: f32,
     pub mirror: Option<usize>,
     pub allow_cross_game: bool,
-    pub enforce_quotas: bool,
-    pub enforce_budget: bool,
     pub min_conf: Confidence,
     /// The chosen prefab, read once when the selection changes (the panel paints every frame, so
     /// re-reading and re-parsing the file per frame would be pure waste).
@@ -486,8 +484,6 @@ impl Default for PrefabUi {
             yaw_deg: 0.0,
             mirror: None,
             allow_cross_game: true,
-            enforce_quotas: true,
-            enforce_budget: true,
             min_conf: Confidence::Approximate,
             preview: None,
             last: None,
@@ -525,8 +521,6 @@ impl PrefabUi {
         PlaceOptions {
             xform: Xform { origin: if self.at_camera { drop } else { self.origin }, yaw_deg: self.yaw_deg, mirror: self.mirror },
             min_confidence: self.min_conf,
-            enforce_quotas: self.enforce_quotas,
-            enforce_budget: self.enforce_budget,
             allow_cross_game: self.allow_cross_game,
             dry_run: false,
         }
@@ -725,10 +719,6 @@ impl crate::App {
                                             st.mirror = ax;
                                         }
                                     }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut st.enforce_quotas, "respect per-object limits");
-                                    ui.checkbox(&mut st.enforce_budget, "respect the budget");
                                 });
                                 if cross {
                                     ui.separator();

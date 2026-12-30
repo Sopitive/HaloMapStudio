@@ -122,6 +122,8 @@ mod reach_widget; // #reach-widget  Reach's own UI widgets (cui_screen 'cusc'), 
 mod reach_chud; // #reach-chud  Reach's HUD authoring (chud_globals 'chgd'): the navpoint palette + anchor
 mod reach_action_hold; // #use-hold  the action button's hold-to-use rule
 mod reach_hud; // #reach-hud  the first-person HUD from the chud tags: ammo/grenades/vitals, the name-tag mode, the respawn countdown
+#[cfg(test)]
+mod reach_load_audit;
 mod reach_jmad; // Reach model_animation_graph decode: codecs + sampling (#reach-skin)
 mod reach_projectile; // #projectile  Reach `weap` BARRELS + `proj` tag fields (what a shot launches and plays)
 mod play_fire; // #weapon-fire  the engine's trigger / barrel / magazine state machines: held fire, recovery, bursts, heat, charge
@@ -2448,6 +2450,19 @@ struct XformOp {
     /// Candidate TARGET faces: the oriented box faces of every other placed object. Those objects
     /// do not move during the op, so this is gathered once too and only distance-filtered per frame.
     snap_tgt: Vec<snap::Face>,
+}
+
+/// The floating Object panel, pinned to the top right (its rows are drawn where it is shown).
+fn object_panel_window(ctx: &egui::Context) -> egui::Window<'static> {
+    let panel_h = (ctx.available_rect().height() - 52.0).max(240.0);
+    egui::Window::new("Object")
+        .anchor(egui::Align2::RIGHT_TOP, [-8.0, 40.0])
+        .default_width(270.0)
+        .default_height(panel_h)
+        .max_height(panel_h)
+        .resizable(true)
+        .collapsible(true)
+        .vscroll(true)
 }
 
 /// Full per-object data parsed from a .mvar, keyed by render datum, so the
@@ -20141,16 +20156,7 @@ impl eframe::App for App {
             // shrink the viewport every time a forge object is clicked). Opened FULLY EXPANDED
             // vertically so every forge option is visible without scrolling — fill the viewport
             // height from the anchor down. vscroll stays as a safety net for very short windows.
-            let panel_h = (ctx.available_rect().height() - 52.0).max(240.0);
-            egui::Window::new("Object")
-                .anchor(egui::Align2::RIGHT_TOP, [-8.0, 40.0])
-                .default_width(270.0)
-                .default_height(panel_h)
-                .max_height(panel_h)
-                .resizable(true)
-                .collapsible(true)
-                .vscroll(true)
-                .show(ctx, |ui| {
+            object_panel_window(ctx).show(ctx, |ui| {
                 // "outside playable space" strip, live per frame for the selection.
                 self.bsp_warn_panel_strip(ui, datum);
                 // This panel is the editable forge record only (the raw datum / forge index /
@@ -20600,7 +20606,7 @@ impl eframe::App for App {
                             self.h4_rows_type_extras(ui, &mut m);
                             self.h4_rows_scale_raw(ui, &mut m);
                         } else if self.h3_active {
-                            self.h3_rows_shape(ui, &mut m);
+                            Self::h3_rows_shape(ui, &mut m);
                         } else {
                         ui.label("boundary");
                         let shapes = ["none", "sphere", "cylinder", "box"];
@@ -20671,7 +20677,7 @@ impl eframe::App for App {
                         } else if m.cached_type == 19 {
                             ui.label("location name");
                             let mut ln = if m.location_name == 0xFFFF { -1 } else { m.location_name as i32 };
-                            ui.add(egui::DragValue::new(&mut ln).range(-1..=255));
+                            ui.add(egui::DragValue::new(&mut ln).range(-1..=254));
                             m.location_name = if ln < 0 { 0xFFFF } else { ln as u16 };
                             ui.end_row();
                         }
@@ -21134,7 +21140,7 @@ impl eframe::App for App {
                     }
                 }
             }
-            if self.h3_active && sim_particles { self.h3_draw_effects(time); } // #h3-effects
+            if self.h3_active && (sim_particles || want_flares) { self.h3_draw_effects(time, sim_particles, want_flares); } // #h3-effects
             if self.gfx.particle_rate == 0 || self.gfx.flat_mode {
                 // Particles switched off entirely: drop the last batch so the final simulated
                 // frame cannot sit frozen in mid-air. (Assigning an empty Vec is free.)

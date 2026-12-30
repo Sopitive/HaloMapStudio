@@ -385,10 +385,6 @@ pub struct Options {
     pub keep_origin: bool,
     /// Refuse any mapping worse than this.
     pub min_confidence: Confidence,
-    /// Honour the target palette's per-entry `maximum allowed`.
-    pub enforce_quotas: bool,
-    /// Honour the target canvas's `maximum_budget`.
-    pub enforce_budget: bool,
     /// An explicit template; None = the one with the fewest objects.
     pub template: Option<PathBuf>,
     /// The unix timestamp stamped into the converted file's content header. `None` = read the
@@ -407,7 +403,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options { offset: [0.0; 3], yaw_deg: 0.0, layout_scale: 1.0, keep_origin: false,
-            min_confidence: Confidence::Approximate, enforce_quotas: true, enforce_budget: true, template: None,
+            min_confidence: Confidence::Approximate, template: None,
             stamp_unix: None }
     }
 }
@@ -737,8 +733,9 @@ pub fn convert(cat: &Catalog, table: &Table, src: &XVariant, dst_game: Game, dst
         rep.objects[p.report_index].dst_pos = p.pos;
     }
 
-    // --- 3. gates: per-entry quota, total budget, slot cap. Gameplay objects go first so a
-    //        budget crunch never costs the spawns and objectives.
+    // --- 3. the slot cap, the one limit a match holds a variant to: Forge's per-item maximum and
+    //        budget only stop Forge itself (the writers raise both to what is placed). Gameplay
+    //        objects go first so a full variant never costs the spawns and objectives.
     // The REAL slot budget: the title's array minus whatever the template must keep.
     let slot_cap = (match dst_game { Game::Halo3 => 640usize, _ => 651 }).saturating_sub(tmpl.reserved);
     if tmpl.reserved > 0 {
@@ -750,22 +747,13 @@ pub fn convert(cat: &Catalog, table: &Table, src: &XVariant, dst_game: Game, dst
         let k = pool.iter().find(|c| Some(&c.key) == resolved[i].as_ref().map(|p| &p.dst)).map(|c| c.kind()).unwrap_or(Kind::Unknown);
         (!k.is_gameplay(), i)
     });
-    let mut per_entry: HashMap<(u32, u32), usize> = HashMap::new(); // (category_index, quota) -> placed
     let mut spent = 0u32;
     let mut kept: Vec<usize> = Vec::new();
     for i in order {
         let Some(p) = resolved[i].as_ref() else { continue };
         let Some(c) = pool.iter().find(|c| c.key == p.dst) else { continue };
-        let Some(spot) = c.spot_on(dst_canvas) else { continue };
-        let mut deny: Option<String> = None;
-        if kept.len() >= slot_cap { deny = Some(format!("the target variant holds only {slot_cap} objects")); }
-        if deny.is_none() && opt.enforce_quotas && c.max_allowed > 0 {
-            let n = per_entry.entry((spot.category_index, spot.quota)).or_default();
-            if *n as i32 >= c.max_allowed { deny = Some(format!("'{}' is capped at {} per variant", c.entry, c.max_allowed)); }
-        }
-        if deny.is_none() && opt.enforce_budget && tmpl.budget_max > 0 && c.price > 0 && spent + c.price as u32 > tmpl.budget_max {
-            deny = Some(format!("over the canvas budget ({} of {})", spent, tmpl.budget_max));
-        }
+        if c.spot_on(dst_canvas).is_none() { continue; }
+        let deny = (kept.len() >= slot_cap).then(|| format!("the target variant holds only {slot_cap} objects"));
         match deny {
             Some(why) => {
                 resolved[i] = None;
@@ -774,7 +762,6 @@ pub fn convert(cat: &Catalog, table: &Table, src: &XVariant, dst_game: Game, dst
                 r.note = format!("{why} [{}]", r.note);
             }
             None => {
-                *per_entry.entry((spot.category_index, spot.quota)).or_default() += 1;
                 spent += c.price.max(0) as u32;
                 kept.push(i);
             }
@@ -1271,28 +1258,28 @@ mod tests {
         assert!(rt.contains("BYTE-IDENTICAL"), "{rt}");
     }
 
-    /// The GATES bite: with the quota and budget caps off, MORE objects survive than with them
-    /// on, and no run ever exceeds the canvas's slot array.
+    /// Only the slot array limits a conversion: Forge's per-item maximum and budget drop nothing.
     #[test]
-    fn quota_budget_and_slot_gates_bite() {
+    fn only_the_slots_limit_a_conversion() {
         let Some((cat, tab)) = ready() else { return };
-        let Some(src) = reach_source(&cat) else { return };
+        let Some(mut src) = reach_source(&cat) else { return };
         let Some(canvas) = cat.canvases(Game::Halo3).into_iter().find(|c| c == "sandbox") else { return };
         if canvas_path(Game::Halo3, &canvas).is_none() { return; }
-        let strict = Options::default();
-        let mut loose = Options::default();
-        loose.enforce_quotas = false;
-        loose.enforce_budget = false;
-        let (Ok(a), Ok(b)) = (convert(&cat, &tab, &src, Game::Halo3, &canvas, &strict),
-                              convert(&cat, &tab, &src, Game::Halo3, &canvas, &loose)) else { return };
-        eprintln!("halo3 gates: strict {} vs loose {} of {}", a.report.mapped(), b.report.mapped(), src.objects.len());
-        assert!(b.report.mapped() >= a.report.mapped(), "turning the gates OFF must never place fewer objects");
-        // the slot cap is absolute either way
-        for r in [&a.report, &b.report] {
-            assert!(r.mapped() <= 640, "{} objects is past Halo 3's 640 slots", r.mapped());
-        }
-        // a dropped object always says why
-        assert!(a.report.objects.iter().filter(|o| o.status == Status::Dropped).all(|o| !o.note.is_empty()));
+        // one item over and over, enough to overspend and to pass the slots: the first that costs enough
+        let mut seen = std::collections::HashSet::new();
+        let one: Vec<_> = src.objects.iter().filter(|o| seen.insert(o.key.clone())).cloned().collect();
+        let Some(a) = one.into_iter().find_map(|o| {
+            src.objects = vec![o; 700];
+            convert(&cat, &tab, &src, Game::Halo3, &canvas, &Options::default()).ok().filter(|a| a.report.budget_spent > a.report.budget_max)
+        }) else { panic!("no source item overspends, so this proves nothing") };
+        let r = &a.report;
+        eprintln!("halo3: {} of {} placed, budget {} of {}", r.mapped(), src.objects.len(), r.budget_spent, r.budget_max);
+        assert!(r.mapped() <= 640, "{} objects is past Halo 3's 640 slots", r.mapped());
+        assert!(r.mapped() > 200, "only {} placed", r.mapped());
+        let full = r.objects.iter().filter(|o| o.note.contains("holds only")).count();
+        assert!(full > 0, "the source must overflow the slots too");
+        assert!(r.objects.iter().all(|o| !o.note.contains("budget") && !o.note.contains("capped")));
+        assert!(r.objects.iter().filter(|o| o.status == Status::Dropped).all(|o| !o.note.is_empty()), "a dropped object always says why");
     }
 
     /// The confidence FLOOR is honoured: asking for `exact` only can never let a `close` or

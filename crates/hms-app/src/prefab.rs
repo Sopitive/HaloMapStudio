@@ -42,7 +42,7 @@
 //! not. Cross-game placement routes each object through the existing `xgame` equivalence resolver
 //! and reports, per object, whether the match was exact, close or approximate - and an object with
 //! no acceptable match is DROPPED and listed, never silently swapped for a wildly wrong piece.
-//! ALL OR NOTHING. Capacity (object slots / per-entry quota / canvas budget) is checked BEFORE
+//! ALL OR NOTHING. Capacity (object slots) is checked BEFORE
 //! anything is created, so a prefab that does not fit places nothing at all and names the limit it
 //! hit; and if a creation still fails half way through, everything already made is rolled back
 //! ([`PrefabScene::pf_remove`]). Half a structure is never left behind.
@@ -926,10 +926,6 @@ pub struct PlaceOptions {
     pub xform: Xform,
     /// Refuse anything the equivalence resolver rates worse than this (cross-game only).
     pub min_confidence: Confidence,
-    /// Honour the target palette's per-entry `Maximum Allowed`.
-    pub enforce_quotas: bool,
-    /// Honour the target canvas's budget.
-    pub enforce_budget: bool,
     /// Allow the CROSS-GAME route (step two). With this off, a prefab from another game is
     /// refused outright rather than resolved - same-game placement never depends on it.
     pub allow_cross_game: bool,
@@ -942,8 +938,6 @@ impl Default for PlaceOptions {
         PlaceOptions {
             xform: Xform::default(),
             min_confidence: Confidence::Approximate,
-            enforce_quotas: true,
-            enforce_budget: true,
             allow_cross_game: true,
             dry_run: false,
         }
@@ -1108,10 +1102,9 @@ pub fn resolve_objects(
 
 /// Would this set of outcomes FIT? `Some(reason)` = no, and nothing must be created.
 ///
-/// Three limits, each the one the open title actually enforces: the variant's object SLOTS, the
-/// palette entry's `Maximum Allowed`, and the canvas BUDGET. A refusal names the limit and the
-/// numbers, so "it does not fit" is never a mystery.
-pub fn capacity_refusal(outcomes: &[Outcome], pal: &[PalRow], cap: &Capacity, opt: &PlaceOptions) -> Option<String> {
+/// The one limit a match holds a variant to is its object SLOTS. Forge's per-item maximum and budget
+/// only stop Forge itself, so they refuse nothing here (a save raises both to what is placed).
+pub fn capacity_refusal(outcomes: &[Outcome], pal: &[PalRow], cap: &Capacity) -> Option<String> {
     let want: Vec<&PalRow> = outcomes.iter().filter(|o| o.kind.placed()).filter_map(|o| o.pal.and_then(|i| pal.get(i))).collect();
     if want.is_empty() {
         return Some(format!(
@@ -1130,36 +1123,6 @@ pub fn capacity_refusal(outcomes: &[Outcome], pal: &[PalRow], cap: &Capacity, op
             cap.slots_max.saturating_sub(cap.slots_used),
             cap.slots_max
         ));
-    }
-    if opt.enforce_quotas {
-        let mut add: HashMap<u32, u32> = HashMap::new();
-        for r in &want {
-            *add.entry(r.spot[1]).or_default() += 1;
-        }
-        let mut over: Vec<String> = Vec::new();
-        for (quota, n) in add {
-            let row = want.iter().find(|r| r.spot[1] == quota).unwrap();
-            if row.max_allowed <= 0 {
-                continue; // unlimited
-            }
-            let have = cap.per_quota.get(&quota).copied().unwrap_or(0);
-            if have + n > row.max_allowed as u32 {
-                over.push(format!("{} ({} placed + {} wanted > max {})", row.display, have, n, row.max_allowed));
-            }
-        }
-        if !over.is_empty() {
-            return Some(format!("it would pass this canvas's per-object limit for {}", over.join("; ")));
-        }
-    }
-    if opt.enforce_budget && cap.budget_priced && cap.budget_max > 0.0 {
-        let add: f64 = want.iter().map(|r| r.price).sum();
-        if cap.budget_spent + add > cap.budget_max {
-            return Some(format!(
-                "it costs {add:.0} of budget and only {:.0} of the canvas's {:.0} is left",
-                cap.budget_max - cap.budget_spent,
-                cap.budget_max
-            ));
-        }
     }
     None
 }
@@ -1341,7 +1304,7 @@ pub fn place(scene: &mut dyn PrefabScene, pf: &Prefab, opt: &PlaceOptions) -> Re
         .filter_map(|o| o.pal.and_then(|i| pal.get(i)).map(|r| r.price))
         .sum();
 
-    if let Some(why) = capacity_refusal(&outcomes, &pal, &cap, opt) {
+    if let Some(why) = capacity_refusal(&outcomes, &pal, &cap) {
         rep.objects = outcomes;
         rep.refused = Some(why);
         return rep;
@@ -1432,7 +1395,7 @@ prefab save <name>                         save the current selection as a prefa
 prefab list [filter]                       what is saved (objects, game, canvas, date)
 prefab show <name>                         what one prefab contains
 prefab place <name> [at X Y Z] [yaw DEG] [mirror x|y|z] [report] [dry]
-                                           [nocrossgame] [noquota] [nobudget]
+                                           [nocrossgame]
                                            [minconf exact|close|approximate]
 prefab rename <old> <new>                  rename a prefab
 prefab delete <name>                       delete a prefab
@@ -1608,8 +1571,7 @@ fn parse_place(t: &[String], scene: &dyn PrefabScene) -> Result<(String, PlaceOp
                 full = true;
             }
             "nocrossgame" => opt.allow_cross_game = false,
-            "noquota" => opt.enforce_quotas = false,
-            "nobudget" => opt.enforce_budget = false,
+            "noquota" | "nobudget" => {} // always so now; older scripts still say it
             other => return Err(format!("unknown prefab place option '{other}'\n{USAGE}")),
         }
         i += 1;
@@ -1831,7 +1793,7 @@ mod tests {
         let out = resolve_objects(&pf, &pal_rows(), Game::Halo4, false, &cat, &table, &opt);
         assert!(out.iter().all(|o| o.kind == MatchKind::Unmatched));
         assert!(out[0].note.contains("cross-game placement on"), "{}", out[0].note);
-        let refusal = capacity_refusal(&out, &pal_rows(), &Capacity::default(), &opt).expect("refused");
+        let refusal = capacity_refusal(&out, &pal_rows(), &Capacity::default()).expect("refused");
         assert!(refusal.contains("none of its 3 object(s) resolved"), "{refusal}");
     }
 
@@ -1939,28 +1901,17 @@ mod tests {
         let opt = PlaceOptions::default();
         let out = resolve_objects(&pf, &pal, Game::Reach, true, &cat, &table, &opt);
         let ok = Capacity { slots_used: 10, slots_max: 651, budget_spent: 0.0, budget_max: 1000.0, budget_priced: true, per_quota: HashMap::new() };
-        assert!(capacity_refusal(&out, &pal, &ok, &opt).is_none(), "a prefab that fits is not refused");
+        assert!(capacity_refusal(&out, &pal, &ok).is_none(), "a prefab that fits is not refused");
 
         // slots
         let full = Capacity { slots_used: 650, ..ok.clone() };
-        let why = capacity_refusal(&out, &pal, &full, &opt).expect("slots");
+        let why = capacity_refusal(&out, &pal, &full).expect("slots");
         assert!(why.contains("3 object slot(s)") && why.contains("only 1"), "{why}");
 
-        // per-entry quota: block_1x1 allows 4 and 4 are already placed
-        let mut q = ok.clone();
-        q.per_quota.insert(0, 4);
-        let why = capacity_refusal(&out, &pal, &q, &opt).expect("quota");
-        assert!(why.contains("Block 1x1") && why.contains("max 4"), "{why}");
-        assert!(capacity_refusal(&out, &pal, &q, &PlaceOptions { enforce_quotas: false, ..opt.clone() }).is_none(), "noquota lifts it");
-
-        // budget: the three pieces cost 70 and only 50 is left
-        let b = Capacity { budget_spent: 950.0, ..ok.clone() };
-        let why = capacity_refusal(&out, &pal, &b, &opt).expect("budget");
-        assert!(why.contains("costs 70") && why.contains("only 50"), "{why}");
-        assert!(capacity_refusal(&out, &pal, &b, &PlaceOptions { enforce_budget: false, ..opt.clone() }).is_none(), "nobudget lifts it");
-        // an unpriced title (Reach) is never refused on budget, and says so instead
-        let unpriced = Capacity { budget_priced: false, ..b.clone() };
-        assert!(capacity_refusal(&out, &pal, &unpriced, &opt).is_none());
+        // Forge's per-item maximum (block_1x1 allows 4) and budget refuse nothing: a match reads neither
+        let mut over = Capacity { budget_spent: 5000.0, ..ok.clone() };
+        over.per_quota.insert(0, 40);
+        assert!(capacity_refusal(&out, &pal, &over).is_none());
     }
 
     /// A malformed prefab file is REJECTED cleanly - a message, never a panic, and never a write
@@ -2096,7 +2047,7 @@ mod tests {
         assert_eq!(o.xform.origin, [10.0, 20.0, 30.0]);
         assert_eq!(o.xform.yaw_deg, 90.0);
         assert_eq!(o.xform.mirror, Some(1));
-        assert!(full && !o.enforce_quotas && o.enforce_budget);
+        assert!(full);
         // no `at` -> the drop point (the camera)
         let (_, o, _) = parse_place(&tok("tower"), &Nothing).unwrap();
         assert_eq!(o.xform.origin, [1.0, 2.0, 3.0]);

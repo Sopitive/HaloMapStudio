@@ -625,8 +625,12 @@ function parseReachSlot(br, slotIdx, axis, bb, ext, labels, warnings) {
   let weaponClips = 0, teleChannel = 0, telePass = 0, locationName = 0xFFFF;
   if (mpType === 1) weaponClips = br.bits(8);
   else if (mpType >= 12 && mpType <= 14) { teleChannel = br.bits(5); telePass = br.bits(5); }
-  else if (mpType === 19 && !br.flag()) locationName = br.bits(8);
-  if (folder === 0xFFFF || item === 0xFF) return { empty: true };
+  else if (mpType === 19) {
+    // a plain 8 bits, one more than the index, 0 = none; HMS up to 1.9.4 wrote a flag in front instead
+    if (!br.oldNames) locationName = (br.bits(8) - 1) & 0xFFFF;
+    else if (!br.flag()) locationName = br.bits(8);
+  }
+  if (folder === 0xFFFF || item === 0xFF) return { empty: true, objectType: mpType };
   const [fwd, up] = decodeOrientationReach(upIsGlobal, upQuant, angleQ);
   const raw = {
     folder, item, pos, team, color, fwd, up, upIsGlobal, upQuant, forwardAngleQ: angleQ, spawnSeq, respawn,
@@ -655,6 +659,24 @@ function parseReach(payload, blf, warnings) {
   const bb = h.bb;
   const ext = [f32(bb[1] - bb[0]), f32(bb[3] - bb[2]), f32(bb[5] - bb[4])];
   const axis = reachAxisBits(21, ext);
+  // which way the location names were written: the reading the placed counts after the slots agree with
+  const start = br.pos;
+  const wrong = (oldNames) => {
+    br.pos = start; br.oldNames = oldNames;
+    const placed = new Array(256).fill(0);
+    let named = false, n = 0;
+    for (let s = 0; s < 651; s++) {
+      const o = parseReachSlot(br, s, axis, bb, ext, h.labels, []);
+      if (!o) continue;
+      if (o.objectType === 19) named = true;
+      if (!o.empty) placed[o.paletteIndex]++;
+    }
+    for (let i = 0; i < Math.min(h.numQuotas, 256); i++) { br.bits(16); if (br.bits(8) !== Math.min(placed[i], 255)) n++; }
+    return { n, named };
+  };
+  const game = wrong(false);
+  const old = game.named && game.n > 0 && wrong(true).n < game.n;
+  br.pos = start; br.oldNames = old;
   const objects = [];
   let empties = 0;
   for (let s = 0; s < 651; s++) {

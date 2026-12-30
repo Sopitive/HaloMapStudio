@@ -6,7 +6,7 @@
 //! this file only READS the Halo 3 tags into the Reach structures and lets that simulator run them
 //! (`SceneController::simulate_emitter` / `billboard_particle`). Offsets are the MCC cache's.
 //! Light volumes (`ltvl`: grav lifts, man cannons, light shafts) are drawn by their own law, below, through
-//! the same particle pass. Not drawn: mesh particles, distortion, beams, contrails and decals.
+//! the same particle pass. Lens flares are in `flares.rs`. Not drawn: mesh particles, distortion, beams, contrails and decals.
 use super::cache::H3Cache;
 use super::edit::h3_tag_index;
 use crate::h4::cache::ByteRead;
@@ -17,7 +17,7 @@ use hms_render::{GpuMesh, MeshRenderer, MeshVertex};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-type Tex = Option<Arc<(wgpu::TextureView, wgpu::Texture)>>;
+pub(super) type Tex = Option<Arc<(wgpu::TextureView, wgpu::Texture)>>;
 
 pub const OFF_PRT3_RENDER_METHOD: usize = 0x3C;
 const EVENT: usize = 0x44;
@@ -27,7 +27,7 @@ const LOCATION: usize = 0xC;
 const PART: usize = 0x60;
 
 /// The bytes a `tag_data` field at `o` points to.
-fn blob(c: &H3Cache, o: usize) -> Option<&[u8]> {
+pub(super) fn blob(c: &H3Cache, o: usize) -> Option<&[u8]> {
     let d = c.data();
     let size = d.u32_at(o) as usize;
     if !(0xC..=0x400).contains(&size) { return None; }
@@ -35,7 +35,7 @@ fn blob(c: &H3Cache, o: usize) -> Option<&[u8]> {
     d.get(at..at + size)
 }
 
-fn fin(v: f32) -> f32 { if v.is_finite() { v } else { 0.0 } }
+pub(super) fn fin(v: f32) -> f32 { if v.is_finite() { v } else { 0.0 } }
 fn v3(c: &H3Cache, o: usize) -> Vec3 { let d = c.data(); Vec3::new(fin(d.f32_at(o)), fin(d.f32_at(o + 4)), fin(d.f32_at(o + 8))) }
 
 /// An editable property: input / range / modifier / modifier input bytes, the function, its constant.
@@ -100,7 +100,7 @@ fn emitter(c: &H3Cache, b: usize) -> ParticleEmitterDef {
 }
 
 /// The effect's event schedule.
-fn effect_def(c: &H3Cache, effe: usize) -> Option<Arc<EffectDef>> {
+pub(super) fn effect_def(c: &H3Cache, effe: usize) -> Option<Arc<EffectDef>> {
     let (m, d) = (c.tag_meta(effe)?, c.data());
     let (n, eo) = c.block(m + 0x2C)?;
     let t = |o: usize| fin(d.f32_at(o)).max(0.0);
@@ -287,14 +287,14 @@ impl LightVolume {
 /// A light volume an effect's event shows, and where it sits on the object.
 struct Volume { event: usize, volumes: Vec<LightVolume>, place: (Vec3, Quat) }
 
-/// The light volume parts of an effect: (event, tag, location's marker).
-fn volume_parts(c: &H3Cache, effe: usize) -> Vec<(usize, usize, u32)> {
+/// An effect's parts of one tag class: (event, tag, location's marker).
+pub(super) fn parts(c: &H3Cache, effe: usize, class: &[u8; 4]) -> Vec<(usize, usize, u32)> {
     let d = c.data();
     let Some(m) = c.tag_meta(effe) else { return Vec::new() };
     let locs = locations(c, m);
     let Some((n, eo)) = c.block(m + 0x2C) else { return Vec::new() };
     (0..n.min(32)).flat_map(|e| c.block(eo + e * EVENT + 0x20).map_or(Vec::new(), |(n, o)| (0..n.min(32)).map(|i| (e, o + i * PART)).collect())).filter_map(|(e, p)| {
-        let tag = c.tag_ref_of(p + 0x10, b"ltvl")?;
+        let tag = c.tag_ref_of(p + 0x10, class)?;
         Some((e, tag, usize::try_from(d.i16_at(p + 4)).ok().and_then(|i| locs.get(i)).copied().unwrap_or(0)))
     }).collect()
 }
@@ -314,7 +314,7 @@ pub fn effects_of(c: &H3Cache, obje: usize) -> Vec<(usize, u32)> {
 }
 
 /// One effect of one object definition: its systems and light volumes, and where each sits on the object.
-struct Fitted { effect: Arc<EffectDef>, systems: Arc<Vec<ParticleSystemDef>>, places: Vec<(Vec3, Quat)>, volumes: Vec<Volume> }
+pub(super) struct Fitted { pub effect: Arc<EffectDef>, systems: Arc<Vec<ParticleSystemDef>>, places: Vec<(Vec3, Quat)>, volumes: Vec<Volume>, pub flares: Vec<(usize, Arc<super::flares::Lens>, Vec<(Vec3, Quat)>)> }
 
 fn fit(c: &H3Cache, obje: usize) -> Vec<Fitted> {
     let model = super::objects::model_of(c, obje);
@@ -323,10 +323,15 @@ fn fit(c: &H3Cache, obje: usize) -> Vec<Fitted> {
         let place = |sid: u32| frame(sid).or_else(|| frame(marker)).unwrap_or((Vec3::ZERO, Quat::IDENTITY));
         let systems = systems_of(c, e);
         let places = systems.iter().map(|s| place(s.loc_sid)).collect();
-        let volumes = volume_parts(c, e).into_iter().map(|(event, tag, sid)| Volume { event, volumes: light_volumes(c, tag), place: place(sid) }).collect();
-        Some(Fitted { effect: effect_def(c, e)?, systems: Arc::new(systems), places, volumes })
-    }).filter(|f| !f.systems.is_empty() || !f.volumes.is_empty()).collect()
+        let volumes = parts(c, e, b"ltvl").into_iter().map(|(event, tag, sid)| Volume { event, volumes: light_volumes(c, tag), place: place(sid) }).collect();
+        // a flare shows at every marker of its location's name
+        let flares = super::flares::effect_flares(c, e, &|sid| { let all = super::flares::marker_places(c, obje, sid); if all.is_empty() { vec![place(sid)] } else { all } });
+        Some(Fitted { effect: effect_def(c, e)?, systems: Arc::new(systems), places, volumes, flares })
+    }).filter(|f| !f.systems.is_empty() || !f.volumes.is_empty() || !f.flares.is_empty()).collect()
 }
+
+/// Is this bitmap's curve gamma-encoded (needs pow 2.2)?
+pub(super) fn encoded(c: &H3Cache, t: u32) -> bool { t != 0 && !super::bitmaps::bitmap_info(c, t as usize).map_or(false, |b| matches!(b.curve, 3 | 4)) }
 
 /// Where an object plays its effects.
 #[derive(Clone, Copy, Debug)]
@@ -360,14 +365,15 @@ pub struct H3Effects {
     defs: HashMap<u32, Option<Arc<ParticleDef>>>,
     tex: HashMap<u32, Tex>,
     white: Tex,
-    clocks: HashMap<u64, EventClock>,
+    pub(super) clocks: HashMap<u64, EventClock>,
     emit: HashMap<u64, EmitState>,
+    pub(super) flares: super::flares::Flares,
     /// Live particles drawn last frame.
     pub live: usize,
 }
 
 impl H3Effects {
-    fn fitted(&mut self, c: &H3Cache, obje: usize) -> Arc<Vec<Fitted>> { self.fitted.entry(obje).or_insert_with(|| Arc::new(fit(c, obje))).clone() }
+    pub(super) fn fitted(&mut self, c: &H3Cache, obje: usize) -> Arc<Vec<Fitted>> { self.fitted.entry(obje).or_insert_with(|| Arc::new(fit(c, obje))).clone() }
     fn def(&mut self, c: &H3Cache, prt3: u32) -> Option<Arc<ParticleDef>> { self.defs.entry(prt3).or_insert_with(|| particle_def(c, prt3 as usize).filter(|d| d.supported).map(Arc::new)).clone() }
 
     /// Advance every site's effects to scene time `t` and billboard their particles, per definition.
@@ -376,9 +382,9 @@ impl H3Effects {
         let mut stats = (0, 0);
         for s in sites {
             for (k, fx) in self.fitted(c, s.obje).iter().enumerate() {
-                let seed = (s.datum as u64) << 8 ^ (k as u64) << 56 ^ 0x4833;
+                let seed = Self::seed(s, k);
                 let effect = fx.effect.clone();
-                let mut clock = self.clocks.remove(&seed).unwrap_or_else(|| EventClock::new(if effect.fixed_seed != 0 { effect.fixed_seed as u32 as u64 } else { seed }));
+                let mut clock = self.clocks.remove(&seed).unwrap_or_else(|| Self::new_clock(&effect, seed));
                 clock.advance(&effect, t);
                 let axis = |v: Vec3| s.world.transform_vector3(v);
                 for (si, sys) in fx.systems.iter().enumerate() {
@@ -421,7 +427,11 @@ impl H3Effects {
         out
     }
 
-    fn texture(&mut self, c: &H3Cache, tag: u32, device: &wgpu::Device, queue: &wgpu::Queue) -> Tex {
+    /// An effect instance's clock seed.
+    pub(super) fn seed(s: &Site, k: usize) -> u64 { (s.datum as u64) << 8 ^ (k as u64) << 56 ^ 0x4833 }
+    pub(super) fn new_clock(effect: &EffectDef, seed: u64) -> EventClock { EventClock::new(if effect.fixed_seed != 0 { effect.fixed_seed as u32 as u64 } else { seed }) }
+
+    pub(super) fn texture(&mut self, c: &H3Cache, tag: u32, device: &wgpu::Device, queue: &wgpu::Queue) -> Tex {
         if tag == 0 { return None; }
         self.tex.entry(tag).or_insert_with(|| super::albedo::decode_rgba(c, tag as usize).map(|mut i| {
             for p in i.px.chunks_exact_mut(4) { p.swap(0, 2); }
@@ -434,7 +444,7 @@ impl H3Effects {
     pub fn build(&mut self, c: &H3Cache, sites: &[Site], view: View, t: f32, mesh: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<GpuMesh> {
         let batches = self.simulate(c, sites, view, t);
         let white = self.white.get_or_insert_with(|| Arc::new(hms_render::upload_texture_bgra(device, queue, &[255; 4], 1, 1))).clone();
-        let gamma = |t: u32| t != 0 && !super::bitmaps::bitmap_info(c, t as usize).map_or(false, |b| matches!(b.curve, 3 | 4));
+        let gamma = |t: u32| encoded(c, t);
         batches.into_values().filter(|b| !b.verts.is_empty()).filter_map(|b| {
             let d = b.def.clone();
             let t = [d.base_map, d.palette_map, d.base_map2, d.alpha_map].map(|t| self.texture(c, t, device, queue));
@@ -613,5 +623,29 @@ mod tests {
                 } }
             }
         }
+    }
+
+    /// Probe (print-only): what the always-playing effects of the maps' objects have that is not drawn.
+    #[test]
+    #[ignore]
+    fn undrawn_census() {
+        let mut n: std::collections::BTreeMap<(String, String), std::collections::BTreeSet<String>> = Default::default();
+        for p in super::super::cache::installed_caches() {
+            let Ok(c) = H3Cache::open(&p) else { continue };
+            let map = p.file_stem().unwrap().to_string_lossy().into_owned();
+            if map.len() > 3 && map.as_bytes()[..3].iter().all(|b| b.is_ascii_digit()) { continue; }
+            let mut objs: std::collections::BTreeSet<usize> = super::super::objects::load_placements(&c).iter().map(|p| p.palette_tag).collect();
+            objs.extend(super::super::palette::palette(&c).iter().map(|i| i.tag));
+            for o in objs { for (e, _) in effects_of(&c, o) {
+                let name = c.tag_name(o).rsplit('\\').next().unwrap().to_string();
+                let d = c.data();
+                if let Some((k, eo)) = c.tag_meta(e).and_then(|m| c.block(m + 0x2C)) { for ev in 0..k.min(32) { if let Some((k, po)) = c.block(eo + ev * EVENT + 0x20) { for q in 0..k.min(32) {
+                    let cl = d.u32_at(po + q * PART + 0x10).to_be_bytes();
+                    n.entry((format!("part {}", String::from_utf8_lossy(&cl)), name.clone())).or_default().insert(map.clone());
+                } } } }
+                for s in systems_of(&c, e) { if let Some(d) = particle_def(&c, s.prt3 as usize).filter(|d| !d.supported) { n.entry((format!("prt3 {}", d.skip_reason), name.clone())).or_default().insert(map.clone()); } }
+            } }
+        }
+        for ((k, o), m) in n { println!("CENSUS {k} | {o} | {}", m.into_iter().collect::<Vec<_>>().join(" ")); }
     }
 }

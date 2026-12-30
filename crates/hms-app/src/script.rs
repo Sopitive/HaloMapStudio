@@ -86,9 +86,9 @@ pub const DEFAULT_SCRIPT: &str = "\
 # prefab list [filter]           what is saved: objects, game, canvas, date
 # prefab show <name>             what one prefab contains
 # prefab place <name> [at X Y Z] [yaw DEG] [mirror x|y|z] [report] [dry]
-#     [nocrossgame] [noquota] [nobudget] [minconf exact|close|approximate]
+#     [nocrossgame] [minconf exact|close|approximate]
 #     no `at` = the camera; one undo step; selected as a group afterwards; a prefab that does not
-#     fit (slots / per-object limit / budget) places NOTHING and says why
+#     fit (object slots) places NOTHING and says why
 # prefab rename <old> <new>   prefab delete <name>   prefab where
 # prefab import <path>        copy a prefab someone shared into your prefabs folder
 # prefab export <name> <path> write a prefab out as a file you can hand to someone
@@ -96,7 +96,7 @@ pub const DEFAULT_SCRIPT: &str = "\
 #     open / drive / capture the cross-game conversion window (GUI only, no input synthesised)
 # convertvariant <src.mvar> <reach|halo4|halo3> <canvas> [as <out.mvar>]   #xgame cross-game port
 #     [offset x,y,z] [yaw <deg>] [scale <s>] [keeporigin] [minconf exact|close|approximate]
-#     [noquota] [nobudget] [template <file.mvar>] [report] [bykind] [dry]
+#     [template <file.mvar>] [report] [bykind] [dry]
 # xgame catalog [filter]    xgame table [filter]    xgame canvases [game]   what can be converted
 # variant get [field]       every global field of the open variant (or one), by its engine name
 # variant set <field> <value...>   name description author editor category budget bounds quotamin quotamax quota

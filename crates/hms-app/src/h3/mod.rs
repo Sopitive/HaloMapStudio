@@ -52,6 +52,7 @@ pub mod limits;
 pub mod link;
 pub mod sound;
 pub mod effects;
+mod flares;
 pub mod lighting;
 pub mod objects;
 pub mod objlight;

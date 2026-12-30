@@ -170,6 +170,12 @@ pub fn obj_meta_from_h3(m: &super::edit::H3ObjMeta, pos: [f32; 3]) -> ObjMeta {
     }
 }
 
+/// A sentence in a grid cell, wrapped to the panel: grid cells do not wrap by themselves, and one long line
+/// would hold the whole panel open at its width.
+pub(crate) fn grid_note(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
+}
+
 impl App {
     /// The load worker's assets -> the editor scene + the palette panel + the variant's objects.
     /// Returns the placed count.
@@ -502,7 +508,7 @@ impl App {
         // a machine runs on settings only the map's own placement has (device_new 0x180393348 leaves none)
         if self.h3_is_machine(datum) && !is_scenario_datum(datum) {
             ui.label("");
-            ui.small("Placed machines do not run: they never turn or open. Attached to a turning one, they turn with it.");
+            crate::h3::app::grid_note(ui, "Placed machines do not run: they never turn or open. Attached to a turning one, they turn with it.");
             ui.end_row();
         }
         let own = is_scenario_datum(datum); // on the map's own objects the game reads "neither" as asymmetric
@@ -541,6 +547,10 @@ impl App {
             }
         });
         ui.end_row();
+        Self::h3_rows_modes(ui, m);
+    }
+
+    pub(crate) fn h3_rows_modes(ui: &mut egui::Ui, m: &mut ObjMeta) {
         ui.label("game modes").on_hover_text("The object only exists in matches of the ticked modes, so one map can have a different layout for each. In Forge the game may hide an object that is not in every mode.");
         ui.vertical(|ui| {
             let mut mask = if m.h3_engine & 0x3FF == 0 { 0x3FF } else { m.h3_engine & 0x3FF };
@@ -550,7 +560,7 @@ impl App {
                     if ui.checkbox(&mut on, *name).changed() { mask ^= 1 << bit; }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("all").clicked() { mask = 0x3FF; }
                 for (bit, (name, _)) in H3_MODES.iter().enumerate().take(2) { if ui.small_button(format!("only {name}")).clicked() { mask = 1 << bit; } }
             });
@@ -795,10 +805,15 @@ impl App {
         self.h3_attach(datum, Some(id), held)
     }
 
-    /// This frame's effect particles for the viewport. #h3-effects
-    pub(crate) fn h3_draw_effects(&mut self, t: f32) {
+    /// This frame's effect particles and lens flares for the viewport. #h3-effects #h3-lens
+    pub(crate) fn h3_draw_effects(&mut self, t: f32, particles: bool, flares: bool) {
         let Some(c) = self.h3_scene.as_ref().map(|s| s.cache().clone()) else { return };
         let sites: Vec<_> = self.last_objects.iter().filter(|o| !self.sound_fx_hidden(o.primary_tag)).filter_map(super::effects::Site::of).collect();
+        if flares {
+            let f = self.h3_edit.effects.flares(&c, &sites, t, &self.render_state.device, &self.render_state.queue);
+            self.renderer.set_lens_flare_instances(f);
+        }
+        if !particles { return; }
         let view = super::effects::View::of(&self.camera);
         let m = self.h3_edit.effects.build(&c, &sites, view, t, self.renderer.mesh_renderer(), &self.render_state.device, &self.render_state.queue);
         self.renderer.set_particle_meshes(m);
@@ -815,6 +830,8 @@ impl App {
         let site = super::effects::Site { datum: 1, obje, world: glam::Mat4::from_translation(self.h3_edit.preview_at) };
         let m = self.h3_edit.preview_effects.build(&c, &[site], super::effects::View::of(cam), t, self.renderer.mesh_renderer(), &self.render_state.device, &self.render_state.queue);
         self.preview_renderer.set_particle_meshes(m);
+        let f = self.h3_edit.preview_effects.flares(&c, &[site], t, &self.render_state.device, &self.render_state.queue);
+        self.preview_renderer.set_lens_flare_instances(f);
     }
 
     /// What an object definition plays (read once per map).
@@ -927,7 +944,7 @@ impl App {
 
     /// Boundary rows for a Halo 3 object: the shape and its sizes in world units (the record keeps
     /// 16-bit quanta over [0, 60] wu, so a size snaps to the nearest 0.001 wu).
-    pub(crate) fn h3_rows_shape(&self, ui: &mut egui::Ui, m: &mut ObjMeta) {
+    pub(crate) fn h3_rows_shape(ui: &mut egui::Ui, m: &mut ObjMeta) {
         ui.label("boundary");
         let shapes = ["none", "sphere", "cylinder", "box"];
         egui::ComboBox::from_id_salt("h3-shape").selected_text(shapes[(m.boundary_shape as usize).min(3)]).show_ui(ui, |ui| {
@@ -937,7 +954,7 @@ impl App {
         let names: &[&str] = match m.boundary_shape { 1 => &["radius"], 2 => &["radius", "top", "bottom"], 3 => &["width", "length", "top", "bottom"], _ => &[] };
         if names.is_empty() { return; }
         ui.label("size (wu)");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (k, n) in names.iter().enumerate() {
                 let mut wu = super::edit::boundary_wu(m.boundary[k]);
                 if ui.add(egui::DragValue::new(&mut wu).range(0.0..=60.0).speed(0.05).max_decimals(3).prefix(format!("{n} "))).changed() {
@@ -1339,6 +1356,51 @@ pub fn scale_unsupported_note(h3_active: bool) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Object panel is pinned to the right, so its left edge is the only way to change its width: dragging
+    /// it has to work with every Halo 3 row in it, both ways.
+    #[test]
+    fn the_object_panel_can_be_narrowed_and_widened() {
+        for shape in 0..4u8 {
+            let ctx = egui::Context::default();
+            let mut m = ObjMeta { boundary_shape: shape, boundary: [30000; 4], h3_engine: 0x3FF, ..Default::default() };
+            let mut frame = |events: Vec<egui::Event>| {
+                let mut r = egui::Rect::NOTHING;
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))), events, ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    r = crate::object_panel_window(ctx).show(ctx, |ui| {
+                        egui::Grid::new("mvar-edit").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+                            crate::App::h3_rows_modes(ui, &mut m);
+                            crate::App::h3_rows_shape(ui, &mut m);
+                            ui.label("run-time minimum");
+                            grid_note(ui, "Placed machines do not run: they never turn or open. Attached to a turning one, they turn with it.");
+                            ui.end_row();
+                        });
+                    }).unwrap().response.rect;
+                });
+                r
+            };
+            let mut drag = |to: f32| {
+                let mut r = egui::Rect::NOTHING;
+                for _ in 0..4 { r = frame(vec![]); }
+                let (a, b) = (r.left_center(), egui::pos2(to, r.center().y));
+                let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                frame(vec![egui::Event::PointerMoved(a)]);
+                frame(vec![press(a, true)]);
+                for k in 1..=10 { frame(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 10.0))]); }
+                for _ in 0..4 { frame(vec![]); } // the grid's columns follow a frame late
+                frame(vec![press(b, false)]);
+                for _ in 0..4 { r = frame(vec![]); }
+                r
+            };
+            let first = drag(1592.0 - 300.0);
+            let wide = drag(1592.0 - 600.0);
+            let narrow = drag(1592.0 - 300.0);
+            println!("PANEL shape {shape}: {:.0} -> {:.0} -> {:.0}", first.width(), wide.width(), narrow.width());
+            assert!((wide.width() - 600.0).abs() < 12.0, "shape {shape}: asked for 600, got {}", wide.width());
+            assert!((narrow.width() - 300.0).abs() < 12.0, "shape {shape}: asked for 300, got {}", narrow.width());
+        }
+    }
     use crate::h3::mvar::H3Quota;
 
     /// Each object type sends the panel field its role names to the record's shared byte, and a

@@ -39,7 +39,7 @@ impl Properties<'_> {
                 };
                 *target = int(0, 31)? as u8;
             }
-            "location_name" if self.cached_type == 19 => *self.location = int(-1, 255)? as u16,
+            "location_name" if self.cached_type == 19 => *self.location = int(-1, 254)? as u16,
             "location_name" => return Err("location_name requires cached_type 19".into()),
             "parent" | "spawn_rel" => {
                 let slot = int(-1, 650)?;

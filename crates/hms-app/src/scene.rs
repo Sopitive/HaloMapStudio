@@ -10176,6 +10176,7 @@ impl SceneController {
                             modulation: rdf(r, 0x44),
                             tint: [rdf(r, 0x48), rdf(r, 0x4c), rdf(r, 0x50)],
                             tint_power: rdf(r, 0x54),
+                            scale: [1.0; 2], legacy: false, sprite: None,
                         });
                     }
                 }
@@ -10188,7 +10189,7 @@ impl SceneController {
                     flags: rd16(&m, 0x34), falloff_fn: rd16(&m, 0x40),
                     bitmap, tex_w, tex_h,
                     gamma: !curve_is_linear(&self.native, c, bitmap),
-                    reflections,
+                    reflections, corona: 0, h3: false,
                 })
             })().map(std::sync::Arc::new);
             self.lens_def_cache.insert(lens, d.clone());
@@ -12607,20 +12608,24 @@ impl SceneController {
         let tx = self.predecode_tx.clone().unwrap();
         self.predecode_inflight.extend(tags.iter().copied());
         self.rebuild_pending = true; // keep the per-frame rebuild polling for arrivals
-        std::thread::Builder::new().name("hms-predecode".into()).spawn(move || {
+        let started = std::thread::Builder::new().name("hms-predecode".into()).spawn(move || {
             use rayon::prelude::*;
             let bmp = BitmapCache::default();
             for chunk in tags.chunks(PREDECODE_BATCH) {
                 let decoded: Vec<(u32, Option<DecodedModel>)> = chunk.par_iter().map(|&t| {
                     let obj = mode_to_obj.get(&t).copied().unwrap_or(0);
-                    (t, decode_model_cached(&native, cache, t, obj, Some(&bmp)))
+                    // one bad model must not end this thread: every model still queued would wait
+                    // for it forever, and none of their objects would ever be drawn
+                    let d = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_model_cached(&native, cache, t, obj, Some(&bmp))));
+                    (t, d.unwrap_or_else(|_| { log::error!("model 0x{t:x} could not be read; its objects are not drawn"); None }))
                 }).collect();
                 for item in decoded {
                     if tx.send(item).is_err() { return; } // the scene was dropped / map switched
                 }
                 native.trim_heaps(); // As in predecode_tags
             }
-        }).ok();
+        });
+        if started.is_err() { self.predecode_inflight.clear(); } // the frame loop decodes them instead
     }
 
     /// Move finished background decodes into `geom_cache`. Returns true while a burst is

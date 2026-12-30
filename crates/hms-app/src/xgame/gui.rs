@@ -26,8 +26,6 @@ pub struct ConvertState {
     pub yaw_deg: f32,
     pub layout_scale: f32,
     pub keep_origin: bool,
-    pub enforce_quotas: bool,
-    pub enforce_budget: bool,
     pub min_conf: Confidence,
     /// Source read from the currently-open variant (or an explicitly picked file).
     pub source: Option<XVariant>,
@@ -56,7 +54,7 @@ impl Default for ConvertState {
         ConvertState {
             target_game: Game::Halo4, target_canvas: String::new(), out_path: String::new(),
             offset: [0.0; 3], yaw_deg: 0.0, layout_scale: 1.0, keep_origin: false,
-            enforce_quotas: true, enforce_budget: true, min_conf: Confidence::Approximate,
+            min_conf: Confidence::Approximate,
             source: None, source_path: None, preview: None, status: String::new(), show_all_rows: false,
             canvases: Vec::new(), catalog: None, table: None, want_preview_load: None,
             stamp_unix: None,
@@ -85,7 +83,7 @@ impl ConvertState {
     pub fn options(&self) -> Options {
         Options {
             offset: self.offset, yaw_deg: self.yaw_deg, layout_scale: self.layout_scale, keep_origin: self.keep_origin,
-            min_confidence: self.min_conf, enforce_quotas: self.enforce_quotas, enforce_budget: self.enforce_budget,
+            min_confidence: self.min_conf, 
             template: None,
             stamp_unix: self.stamp_unix,
         }
@@ -239,8 +237,6 @@ pub fn ui(st: &mut ConvertState, ctx: &egui::Context, open: &mut bool, pick_sour
             });
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut st.keep_origin, "Keep the source world coordinates").changed() { st.preview = None; }
-                if ui.checkbox(&mut st.enforce_quotas, "Respect per-type quotas").changed() { st.preview = None; }
-                if ui.checkbox(&mut st.enforce_budget, "Respect the canvas budget").changed() { st.preview = None; }
                 ui.separator();
                 ui.label("Accept down to");
                 for c in [Confidence::Exact, Confidence::Close, Confidence::Approximate] {

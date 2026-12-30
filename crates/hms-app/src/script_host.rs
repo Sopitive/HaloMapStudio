@@ -3982,7 +3982,7 @@ impl ScriptHost {
     }
 
     /// `save [as <path>]` for the open Halo 4 variant: `build_h4_save_list_core` over the edited
-    /// records -> gates (out-of-bounds = WARNING + clamped, over budget / past 651 slots = refused,
+    /// records -> gates (out-of-bounds = WARNING + clamped, past 651 slots = refused,
     /// quota maximum / type = WARNING) -> `h4::mvar::save_objects`. Only the matchmaking folder
     /// (`hopper_map_variants`) is refused: the game never lists a file saved there. After the save the
     /// written file is the open variant and the records carry their final slots, so a second
