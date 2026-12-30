@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.8.0 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.0 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -150,7 +150,7 @@ const HmsMvar2 = require('./hms-mvar.classic.js');</code></pre>
 <tr><td>Forge labels</td><td>yes</td><td>none in the format</td><td>yes (up to 4 per object)</td><td>yes</td></tr>
 <tr><td>Physics, spawn sequence</td><td>yes</td><td>no</td><td>yes</td><td>yes</td></tr>
 <tr><td>Flag byte</td><td>placement byte (physics, symmetry, placed-at-start, unique)</td><td>bit 0 unique (<code>uniqueSpawn</code>), bit 1 NOT placed at start (<code>placedAtStart</code>, stored inverted), bits 2-3 symmetry (0x00 is ambiguous in the engine), bits 4-7 never read by the engine (kept in <code>extra.mpUnreadBits</code>, meaning unresolved)</td><td>10-bit placement</td><td>11-bit placement</td></tr>
-<tr><td>Game-engine mask</td><td>-</td><td><code>placement.engineMask</code>: the real 10-bit field, bit n = game engine n, 0 reads as all; <code>engineGamesInferred</code> names bits 0 ctf, 3 oddball, 5 koth, 6 assault, 7 territories (INFERRED from stock variants, not proven)</td><td>-</td><td>-</td></tr>
+<tr><td>Game-engine mask</td><td>-</td><td><code>placement.engineMask</code>: the real 10-bit field, bit n = game engine n, 0 reads as all; <code>engineGamesInferred</code> names the modes it holds: bits 0-8 are ctf, slayer, oddball, koth, juggernaut, territories, assault, vip, infection</td><td>-</td><td>-</td></tr>
 <tr><td>Team</td><td>0-7 colours, 8 neutral, <code>null</code> none</td><td>0-8 (the engine folds larger values to 0, so <code>team</code> is folded and <code>extra.teamRaw</code> keeps the stored byte; no &ldquo;none&rdquo;)</td><td>same as Reach</td><td>same as Reach</td></tr>
 <tr><td>Colour, label, scale, parent, physics</td><td>yes</td><td>none of these exist in a Halo 3 record</td><td>yes</td><td>yes</td></tr>
 <tr><td>Objects listed</td><td>every placed object</td><td>Forge-placed objects; base-map slots in <code>extra.unplacedSlots</code></td><td>every placed object</td><td>every placed object</td></tr>
@@ -242,7 +242,7 @@ const HmsMvar2 = require('./hms-mvar.classic.js');</code></pre>
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.8.0 source (2026-11-03). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.0 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

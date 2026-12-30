@@ -13,7 +13,7 @@ use std::path::Path;
 use eframe::egui;
 use crate::objinfo::ObjectInfo;
 
-use super::edit::{build_h3_save_list, H3EditorSet, H3SaveReport, h3_tag, variant_to_editor, H3LiveMeta, ScnEntry, StorageRole, H3_MARKER_TAG, MP_EDIT_MASK, MP_SYMMETRY_MASK, MP_NOT_AT_START, MP_UNIQUE, NEW_SLOT};
+use super::edit::{H3EditorSet, H3SaveReport, h3_tag, variant_to_editor, H3LiveMeta, ScnEntry, StorageRole, H3_MARKER_TAG, MP_EDIT_MASK, MP_SYMMETRY_MASK, MP_NOT_AT_START, MP_UNIQUE, MP_PHYSICS_MASK, MP_FIXED, MP_PHASED, NEW_SLOT};
 use super::scenario::{is_scenario_datum, SLOT_SCENARIO};
 use super::edit_scene::{H3EditorAssets, H3ObjectScene};
 use super::mvar::{parse_h3_variant, save_h3_variant, H3HeaderEdits, H3Variant, H3VariantObject};
@@ -29,6 +29,8 @@ pub(crate) struct H3Built {
     pub v: H3Variant,
     pub list: Vec<H3VariantObject>,
     pub report: H3SaveReport,
+    /// Slot per editor object.
+    pub slots: HashMap<u32, usize>,
 }
 
 /// The save check's findings, shown by `h3_save_window_ui`.
@@ -38,8 +40,6 @@ pub struct H3SaveGate {
     pub out_of_bounds: Vec<u32>,
     /// (palette name, objects placed, the quota's `maximum_allowed`).
     pub over_quota: Vec<(String, u32, u8)>,
-    /// (spent, maximum).
-    pub over_budget: Option<(f32, f32)>,
     /// Objects past the 640 slots, and objects with no palette row: both dropped by the save.
     pub no_slot: usize,
     pub unsaveable: usize,
@@ -47,7 +47,7 @@ pub struct H3SaveGate {
 
 impl H3SaveGate {
     pub fn is_clean(&self) -> bool {
-        self.out_of_bounds.is_empty() && self.over_quota.is_empty() && self.over_budget.is_none() && self.no_slot == 0 && self.unsaveable == 0
+        self.out_of_bounds.is_empty() && self.over_quota.is_empty() && self.no_slot == 0 && self.unsaveable == 0
     }
 
     pub(crate) fn from_built(b: &H3Built, items: &[H3PaletteItem]) -> Self {
@@ -58,7 +58,6 @@ impl H3SaveGate {
         H3SaveGate {
             out_of_bounds: b.report.out_of_bounds.clone(),
             over_quota: b.report.over_quota.iter().map(|&(qi, n, allowed)| (name_of(qi), n, allowed)).collect(),
-            over_budget: b.report.over_budget,
             no_slot: b.report.over_slot_cap,
             unsaveable: b.report.unsaveable,
         }
@@ -78,11 +77,41 @@ pub fn live_meta_of(om: &ObjMeta, team: u8, palette_item: Option<usize>) -> H3Li
     H3LiveMeta {
         team, spawn_time: om.respawn, boundary_shape: om.boundary_shape, boundary_q: om.boundary, palette_item,
         shared_storage: shared, mp_bits: Some(om.placement & MP_EDIT_MASK), engine: Some(om.h3_engine),
+        // detached by the editor / attached; a parent the map lacks leaves the record alone
+        link: match (om.h3_link, om.h3_unlinked) { (Some(l), _) => Some(Some(l)), (None, true) => Some(None), (None, false) => None },
     }
+}
+
+const HELD_TOO_FAR: &str = ". It is more than 3 units from the middle of it, so other players will see it in the wrong place";
+
+/// What the attach row of the Properties panel asked for (carried out after the panel is drawn).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LinkTo {
+    Nothing,
+    Object(u64),
+    /// The parent it has: only "moves with it" changes.
+    Same,
+    /// Everything else selected, to the object the panel shows.
+    Here,
+    /// Whatever stores its angle exactly.
+    Exact,
 }
 
 #[derive(Default)]
 pub struct H3EditState {
+    /// The sound being previewed, and what each object definition asked about so far plays. #h3-sound
+    pub sound: super::sound::H3SoundPreview,
+    pub sounds_of: HashMap<usize, Vec<super::sound::Layer>>,
+    /// The effects running in the viewport and in the palette thumbnail (with where that object stands). #h3-effects
+    pub effects: super::effects::H3Effects,
+    pub preview_effects: super::effects::H3Effects,
+    pub preview_at: glam::Vec3,
+    /// The run-time minimum / maximum set per palette item (quota definition). #h3-limits
+    pub limits: super::limits::LimitMap,
+    pub limit_request: std::cell::Cell<Option<super::limits::LimitEdit>>,
+    pub link_request: std::cell::Cell<Option<(LinkTo, bool)>>,
+    /// What is typed in the attach list's search field.
+    pub link_search: RefCell<String>,
     /// The palette rows, parallel to `App.static_palette`.
     pub items: Vec<H3PaletteItem>,
     /// datum -> the source `.mvar` record (loaded objects; a placed row gets one on its first save).
@@ -94,9 +123,13 @@ pub struct H3EditState {
     /// The load left the base map's own variant slots out of the static scenery, so the editor
     /// must hold them (set by `h3_install_editor_scene`).
     pub scenario_owned: bool,
+    /// The map's own objects a variant object can be attached to (link.rs). #h3-link
+    pub anchors: Vec<super::link::Anchor>,
     /// Palette row of every NEW placement (datum -> row), until it is saved.
     pub placed_rows: HashMap<u32, usize>,
     pub last_save_note: RefCell<String>,
+    /// The slot the last save gave each editor object (`h3_resync_after_save`).
+    pub last_save_slots: RefCell<HashMap<u32, usize>>,
     /// The save check holding a Save / Save As until the window decides.
     pub save_pending: Option<(BspWarnAction, H3SaveGate)>,
     /// Set for the one re-entry "Save anyway" makes, so the gate lets it through.
@@ -121,6 +154,8 @@ pub fn obj_meta_from_h3(m: &super::edit::H3ObjMeta, pos: [f32; 3]) -> ObjMeta {
         label: String::new(),
         placement: m.mp_flags,
         h3_engine: m.game_engine_flags,
+        h3_link: m.link,
+        h3_unlinked: false,
         boundary_shape: m.boundary_shape,
         boundary: m.boundary_q,
         // the record's shared byte lands in the field that names its role for this object type
@@ -208,6 +243,7 @@ impl App {
         self.h3_edit.src = set.src;
         self.h3_edit.kept = set.kept;
         self.h3_edit.scn = set.scn;
+        self.h3_edit.anchors = set.anchors;
     }
 
     /// The open variant's records -> editor objects (the Halo 3 `render_variant_objects`).
@@ -229,6 +265,7 @@ impl App {
         let (own, deleted) = (set.objects.len() - placed, set.scn.len() - (set.objects.len() - placed));
         self.h3_apply_set(set);
         self.h3_edit.placed_rows.clear();
+        self.h3_edit.limits.clear();
         self.apply_pending_obj_flags();
         self.current_variant_path = Some(path.clone());
         self.new_variant_template = None;
@@ -315,6 +352,7 @@ impl App {
             self.mvar_unresolved.clear();
             self.h3_edit.src.clear();
             self.h3_edit.placed_rows.clear();
+            self.h3_edit.limits.clear();
             self.h3_edit.scn.clear();
         }
         // a new variant is NOT the canvas file: give it its own header, so a save cannot ship
@@ -395,7 +433,18 @@ impl App {
         if !self.h3_active { return; }
         let from_scn = self.h3_edit.scn.iter().find(|e| e.datum == from).cloned();
         if let Some(e) = from_scn {
-            if e.rec.quota < 0 { return; }
+            if e.rec.quota < 0 {
+                // one Forge does not manage: the copy is a new placement, when a palette row makes that object
+                let tag = self.h3_tag_of(from);
+                let Some((row, it)) = self.h3_edit.items.iter().enumerate().find(|(_, i)| Some(i.tag) == tag) else { return };
+                let m = super::edit::new_placement_meta(it);
+                let pos = self.mvar_meta.get(&to).map_or(e.rest.0, |m| m.pos);
+                let om = obj_meta_from_h3(&m, pos);
+                self.mvar_colors.insert(to, (om.team, 0xFF));
+                self.mvar_meta.insert(to, om);
+                self.h3_edit.placed_rows.insert(to, row);
+                return;
+            }
             let mut r = if e.rec.placed { e.rec.clone() } else { e.promote.clone() };
             r.slot = NEW_SLOT;
             r.parent = None;
@@ -404,7 +453,9 @@ impl App {
             if let Some(m) = self.mvar_meta.get_mut(&to) { m.slot = 0xFFFF; m.spawn_rel = -1; }
         } else if let Some(mut r) = self.h3_edit.src.get(&from).cloned() {
             r.slot = NEW_SLOT;
+            // the copy's own link (its meta) is written fresh; without one it stands in the world #h3-link
             r.parent = None;
+            r.flags &= !(super::link::SLOT_RELATIVE | super::link::SLOT_HELD);
             self.h3_edit.src.insert(to, r);
             if let Some(m) = self.mvar_meta.get_mut(&to) { m.slot = 0xFFFF; m.spawn_rel = -1; }
         } else if let Some(&row) = self.h3_edit.placed_rows.get(&from) {
@@ -444,17 +495,31 @@ impl App {
     /// (halo3.dll .rdata keys `symmetry`, `on_map_at_start`, `unique_object`): which gametype symmetry the
     /// object is used in, whether it exists when the match starts, whether it is a unique object. The
     /// flags byte's other bits ride through a save as read (edit.rs `MP_EDIT_MASK`).
-    pub(crate) fn h3_rows_placement(&self, ui: &mut egui::Ui, m: &mut ObjMeta) {
-        ui.label("symmetry").on_hover_text("Which gametype symmetry the object is used in. Bit 0x04 is called symmetric and 0x08 asymmetric (the order the Forge menu lists them -- the engine only needs one object of each, so the naming is inferred). 'both' is what a fresh drop gets.");
+    pub(crate) fn h3_rows_placement(&self, ui: &mut egui::Ui, datum: u32, m: &mut ObjMeta) {
+        ui.label("symmetry").on_hover_text("Symmetric and asymmetric: only in matches whose rules are the same for both teams, or are not (one-sided objectives, Juggernaut, Infection). 'Forge only' objects are there while editing and never in a match: notes, guides, spare parts.");
+        // a machine runs on settings only the map's own placement has (device_new 0x180393348 leaves none)
+        if self.h3_is_machine(datum) && !is_scenario_datum(datum) {
+            ui.label("");
+            ui.small("Placed machines do not run: they never turn or open. Attached to a turning one, they turn with it.");
+            ui.end_row();
+        }
+        let own = is_scenario_datum(datum); // on the map's own objects the game reads "neither" as asymmetric
         let mut sym = m.placement & MP_SYMMETRY_MASK;
-        let txt = match sym { 0x0C => "both", 0x04 => "symmetric", 0x08 => "asymmetric", _ => "neither (engine reads as both)" };
+        let txt = match sym { 0x0C => "both", 0x04 => "symmetric", 0x08 => "asymmetric", _ if own => "asymmetric (not set)", _ => "Forge only" };
         egui::ComboBox::from_id_salt("h3-sym").selected_text(txt).show_ui(ui, |ui| {
             ui.selectable_value(&mut sym, 0x0Cu8, "both");
             ui.selectable_value(&mut sym, 0x04u8, "symmetric");
             ui.selectable_value(&mut sym, 0x08u8, "asymmetric");
-            if sym == 0 { ui.selectable_value(&mut sym, 0u8, "neither (engine reads as both)"); }
+            if !own { ui.selectable_value(&mut sym, 0u8, "Forge only"); }
         });
         m.placement = (m.placement & !MP_SYMMETRY_MASK) | sym;
+        ui.end_row();
+        ui.label("physics").on_hover_text("Fixed and phased both hold the object exactly where it is placed, in the air included; it no longer falls or gets knocked away. They differ only while a player moves it in Forge.");
+        let mut ph = m.placement & MP_PHYSICS_MASK;
+        egui::ComboBox::from_id_salt("h3-phys").selected_text(h3_physics_name(ph)).show_ui(ui, |ui| {
+            for v in [0, MP_FIXED, MP_PHASED] { ui.selectable_value(&mut ph, v, h3_physics_name(v)); }
+        });
+        m.placement = (m.placement & !MP_PHYSICS_MASK) | ph;
         ui.end_row();
         ui.label("placement");
         ui.vertical(|ui| {
@@ -464,34 +529,396 @@ impl App {
                 if at_start { m.placement &= !MP_NOT_AT_START; } else { m.placement |= MP_NOT_AT_START; }
             }
             let mut unique = m.placement & MP_UNIQUE != 0;
-            if ui.checkbox(&mut unique, "unique").on_hover_text("The Forge menu's 'unique object' (flag bit 0x01). No shipped variant sets it.").changed() {
+            if ui.checkbox(&mut unique, "unique").on_hover_text("The Forge menu's 'unique object' (flag bit 0x01). The run-time minimum and maximum then count for this object by itself instead of for all of its kind.").changed() {
                 if unique { m.placement |= MP_UNIQUE; } else { m.placement &= !MP_UNIQUE; }
             }
             let rest = m.placement & !MP_EDIT_MASK;
             if rest != 0 {
                 ui.small(egui::RichText::new(format!("other flag bits 0x{rest:02X} kept")).weak())
-                    .on_hover_text("Bits 4-7 of the flags byte: the engine's load path never reads them, so they are saved exactly as found.");
+                    .on_hover_text("Bits 4-5 of the flags byte: the engine's load path never reads them, so they are saved exactly as found.");
             }
         });
         ui.end_row();
-        ui.label("game types").on_hover_text("Which gametype engines the object appears in: a 10-bit mask (0x3FF = every one). The Forge menu does not offer it; stock maps use it to hide a gametype's spawns from the others.");
+        ui.label("game modes").on_hover_text("The object only exists in matches of the ticked modes, so one map can have a different layout for each. In Forge the game may hide an object that is not in every mode.");
         ui.vertical(|ui| {
             let mut mask = if m.h3_engine & 0x3FF == 0 { 0x3FF } else { m.h3_engine & 0x3FF };
             ui.horizontal_wrapped(|ui| {
-                for bit in 0..10u16 {
+                for (bit, (name, _)) in H3_MODES.iter().enumerate() {
                     let mut on = mask >> bit & 1 == 1;
-                    if ui.checkbox(&mut on, match H3_ENGINE_BIT_NAMES[bit as usize] { Some(n) => format!("{bit} {n}"), None => format!("{bit}") })
-                        .on_hover_text(match H3_ENGINE_BIT_NAMES[bit as usize] {
-                            Some(n) => format!("engine bit {bit}: {n} (INFERRED from which objective objects carry only this bit on the stock variants; halo3.dll tests `mask & (1 << engine_type)`)"),
-                            None => format!("engine bit {bit} (halo3.dll tests `mask & (1 << engine_type)`; no name proven)"),
-                        }).changed() {
-                        if on { mask |= 1 << bit; } else { mask &= !(1 << bit); }
+                    if ui.checkbox(&mut on, *name).changed() { mask ^= 1 << bit; }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("all").clicked() { mask = 0x3FF; }
+                for (bit, (name, _)) in H3_MODES.iter().enumerate().take(2) { if ui.small_button(format!("only {name}")).clicked() { mask = 1 << bit; } }
+            });
+            if mask & 0x1FF == 0x1FF { mask = 0x3FF; } else { mask &= 0x1FF; }
+            if mask != 0 && mask != m.h3_engine { m.h3_engine = mask; } // the last mode stays: none at all would read as every one
+        });
+        ui.end_row();
+    }
+
+    /// Where an anchor stands in the editor now: the live object when the variant manages it (None =
+    /// this variant deleted it), else its scenario pose.
+    fn h3_anchor_pose(&self, a: &super::link::Anchor) -> Option<super::link::Pose> {
+        match a.datum {
+            Some(d) if self.h3_edit.scenario_owned && !self.h3_edit.scn.is_empty() => self.mvar_objects.iter().find(|o| o.datum == d).map(super::link::Pose::of),
+            _ => Some(a.rest),
+        }
+    }
+
+    /// Every attached object's link settled against where it and its parent stand now, with the pose
+    /// the parent carried it to (link.rs `settle`).
+    fn h3_links_now(&self) -> Vec<(u32, super::link::H3Link, Option<super::link::Pose>)> {
+        let mut out = Vec::new();
+        for o in self.mvar_objects.iter().chain(self.local_objects.iter()) {
+            let Some(mut l) = self.mvar_meta.get(&o.datum).and_then(|m| m.h3_link) else { continue };
+            let Some(a) = self.h3_edit.anchors.iter().find(|a| a.id == l.id) else { continue };
+            let Some(at) = self.h3_anchor_pose(a) else { continue };
+            let before = l;
+            let carried = l.settle(a, at, &super::link::Pose::of(o));
+            if l != before || carried.is_some() { out.push((o.datum, l, carried)); }
+        }
+        out
+    }
+
+    /// Per frame: attached objects follow a parent that moved, and one the user moved keeps its new
+    /// place relative to the parent. #h3-link
+    fn h3_orphans(&self) -> Vec<u32> {
+        // (one the file itself had deleted is left as it was read)
+        let gone = |id: u64| self.h3_edit.anchors.iter().find(|a| a.id == id).map_or(false, |a| self.h3_anchor_pose(a).is_none()
+            && !self.h3_edit.scn.iter().any(|e| Some(e.datum) == a.datum && e.rec.flags & super::scenario::SLOT_DELETED != 0));
+        self.mvar_objects.iter().chain(self.local_objects.iter()).map(|o| o.datum)
+            .filter(|d| self.mvar_meta.get(d).and_then(|m| m.h3_link).map_or(false, |l| gone(l.id))).collect()
+    }
+
+    pub(crate) fn h3_settle_links(&mut self) {
+        if !self.h3_active { return; }
+        self.h3_hold_fixed();
+        // a parent deleted here lets go of its objects: without it the game would read their offsets as places
+        for d in self.h3_orphans() {
+            if let Some(m) = self.mvar_meta.get_mut(&d) { m.h3_link = None; m.h3_unlinked = true; }
+        }
+        let changed = self.h3_links_now();
+        if changed.is_empty() { return; }
+        let mut moved = false;
+        for (d, l, carried) in changed {
+            if let Some(m) = self.mvar_meta.get_mut(&d) {
+                m.h3_link = Some(l);
+                if let Some(p) = &carried { m.pos = p.pos.to_array(); }
+            }
+            if let Some(p) = carried {
+                moved = true;
+                if let Some(o) = self.mvar_objects.iter_mut().chain(self.local_objects.iter_mut()).find(|o| o.datum == d) {
+                    (o.pos, o.fwd, o.up) = (p.pos.to_array(), p.fwd.to_array(), p.up.to_array());
+                }
+            }
+        }
+        if moved { self.highlight_dirty = true; self.overlays_dirty = true; }
+    }
+
+    /// Is this one of the map's own objects that can be removed but not moved or edited? #h3-fixed
+    pub(crate) fn h3_is_fixed(&self, datum: u32) -> bool {
+        self.h3_active && is_scenario_datum(datum) && self.h3_edit.scn.iter().any(|e| e.datum == datum && e.fixed.is_some())
+    }
+
+    pub(crate) fn h3_is_sound(&self, datum: u32) -> bool {
+        self.h3_tag_of(datum).zip(self.h3_scene.as_ref()).map_or(false, |(t, s)| s.cache().tag_class(t) == Some(*b"ssce"))
+    }
+
+    pub(crate) fn h3_is_machine(&self, datum: u32) -> bool {
+        self.h3_tag_of(datum).zip(self.h3_scene.as_ref()).map_or(false, |(t, s)| s.cache().tag_class(t) == Some(*b"mach"))
+    }
+
+    /// The sizes the map places its fixed objects at (only those that are not 1).
+    pub(crate) fn h3_fixed_scales(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.h3_edit.scn.iter().filter(|_| self.h3_active).filter_map(|e| Some((e.datum, e.fixed?.scale))).filter(|s| (s.1 - 1.0).abs() > 1e-4)
+    }
+
+    /// Swap a fixed part of the map for a Forge placement of the same object at the same place, which can be
+    /// moved, edited and attached; the save removes the original. Returns the new object. #h3-fixed-move
+    pub(crate) fn h3_replace_fixed(&mut self, datum: u32) -> Result<u32, String> {
+        let tag = self.h3_tag_of(datum);
+        let it = self.h3_edit.items.iter().find(|i| Some(i.tag) == tag).cloned().ok_or("Halo 3 can only delete that part of the map, not move it.")?;
+        self.h3_placement_limits(&it)?;
+        let to = self.next_dup_datum;
+        self.next_dup_datum = self.next_dup_datum.wrapping_add(1);
+        let o = self.mvar_objects.iter_mut().chain(self.local_objects.iter_mut()).find(|o| o.datum == datum).ok_or("no such object")?;
+        o.datum = to;
+        let pos = o.pos;
+        self.h3_copy_source_record(datum, to);
+        if let Some(m) = self.mvar_meta.get_mut(&to) { m.pos = pos; }
+        self.mvar_meta.remove(&datum);
+        self.mvar_colors.remove(&datum);
+        for d in self.selected_set.iter_mut().chain(self.selected_datum.as_mut()) { if *d == datum { *d = to; } }
+        if let Some(s) = self.objscene_mut() { s.invalidate(); }
+        self.highlight_dirty = true;
+        self.overlays_dirty = true;
+        Ok(to)
+    }
+
+    /// Per frame: a fixed part of the map that was moved becomes a placement (`h3_replace_fixed`), or goes
+    /// back where the map has it when that cannot be. Waits for a drag to end: it holds the object's id.
+    fn h3_hold_fixed(&mut self) {
+        if self.xform.is_some() { return; }
+        let rest: HashMap<u32, _> = self.h3_edit.scn.iter().filter_map(|e| Some((e.datum, (e.rest, e.fixed?.scale)))).collect();
+        if rest.is_empty() { return; }
+        let moved: Vec<u32> = self.mvar_objects.iter().chain(self.local_objects.iter())
+            .filter(|o| rest.get(&o.datum).map_or(false, |r| (o.pos, o.fwd, o.up) != r.0)).map(|o| o.datum).collect();
+        let (mut swapped, mut resized, mut why) = (0, 0, None);
+        let machine = moved.iter().any(|d| self.h3_is_machine(*d));
+        for d in moved {
+            let ((pos, fwd, up), scale) = rest[&d];
+            match self.h3_replace_fixed(d) {
+                Ok(_) => { swapped += 1; resized += ((scale - 1.0).abs() > 0.01) as usize; }
+                Err(e) => {
+                    if let Some(o) = self.mvar_objects.iter_mut().chain(self.local_objects.iter_mut()).find(|o| o.datum == d) { (o.pos, o.fwd, o.up) = (pos, fwd, up); }
+                    if let Some(m) = self.mvar_meta.get_mut(&d) { m.pos = pos; }
+                    (self.highlight_dirty, self.overlays_dirty) = (true, true);
+                    why = Some(e);
+                }
+            }
+        }
+        if swapped > 0 {
+            self.spawn_status = format!("{swapped} part(s) of the map replaced by a copy you can move and edit.{}{}",
+                if machine { " Machines stop running: a copy never turns or opens." } else { "" },
+                if resized > 0 { " The map had it at another size; Halo 3 places copies at normal size." } else { "" });
+        }
+        if let Some(e) = why { self.spawn_status = e; }
+    }
+
+    /// Attach an object to one of the map's own (`Some(id)`) or detach it. It stays where it stands.
+    pub(crate) fn h3_attach(&mut self, datum: u32, to: Option<u64>, held: bool) -> Result<String, String> {
+        let world = self.mvar_objects.iter().chain(self.local_objects.iter()).find(|o| o.datum == datum).map(super::link::Pose::of)
+            .ok_or_else(|| format!("no editable object 0x{datum:08X}"))?;
+        if self.h3_is_fixed(datum) { return Err("move or replace that part of the map first".into()); }
+        let Some(id) = to else {
+            let m = self.mvar_meta.get_mut(&datum).ok_or("no properties")?;
+            m.h3_link = None;
+            m.h3_unlinked = true;
+            return Ok("not attached to anything".into());
+        };
+        let a = self.h3_edit.anchors.iter().find(|a| a.id == id).ok_or("this map has no such object")?;
+        if a.datum == Some(datum) { return Err("an object cannot be attached to itself".into()); }
+        let at = self.h3_anchor_pose(a).ok_or_else(|| format!("this variant deletes {}", a.name))?;
+        // two map objects attached to each other would carry one another round in circles
+        if a.datum.and_then(|d| self.mvar_meta.get(&d)).map_or(false, |m| m.h3_link.is_some()) { return Err(format!("{} is attached to something itself", a.name)); }
+        let l = super::link::H3Link::new(a, at, &world, held);
+        if let Some(b) = self.h3_scene.as_ref().and_then(|s| s.bounds()) {
+            if !super::link::fits(&l.rel, b) { return Err(format!("too far from {} for this map: its Forge volume cannot store that offset", a.name)); }
+        }
+        let name = a.name.clone();
+        let m = self.mvar_meta.get_mut(&datum).ok_or("no properties")?;
+        m.h3_link = Some(l);
+        m.h3_unlinked = false;
+        let far = held && !super::link::held_in_range(&l.rel);
+        Ok(format!("attached to {name}{}{}", if held { ", moving with it" } else { ", loose" }, if far { HELD_TOO_FAR } else { "" }))
+    }
+
+    /// How far off its angle is stored (degrees); None without a variant's bounds. #h3-exact-angle
+    fn h3_angle_error(&self, datum: u32) -> Option<f32> {
+        let b = self.h3_scene.as_ref().and_then(|s| s.bounds())?;
+        let w = super::link::Pose::of(self.mvar_objects.iter().chain(self.local_objects.iter()).find(|o| o.datum == datum)?);
+        let parent = match self.mvar_meta.get(&datum).and_then(|m| m.h3_link) {
+            Some(l) => { let a = self.h3_edit.anchors.iter().find(|a| a.id == l.id)?; Some((a, self.h3_anchor_pose(a)?)) }
+            None => None,
+        };
+        Some(super::link::angle_error(&w, b, parent))
+    }
+
+    /// Attach it, loose, to the scenery that lets the file hold its angle (link.rs `exact_parent`).
+    fn h3_make_exact(&mut self, datum: u32) -> Result<String, String> {
+        if self.h3_is_fixed(datum) { return Err("move or replace that part of the map first".into()); }
+        let before = self.h3_angle_error(datum).ok_or("no variant to store it in")?;
+        if before < super::link::EXACT_DEG { return Ok("the angle is already exact".into()); }
+        if let Some(l) = self.mvar_meta.get(&datum).and_then(|m| m.h3_link) {
+            if l.held || self.h3_edit.anchors.iter().any(|a| a.id == l.id && !a.steady) { return Err("it is attached to something already".into()); }
+        }
+        let b = self.h3_scene.as_ref().and_then(|s| s.bounds()).ok_or("no variant to store it in")?;
+        let w = self.mvar_objects.iter().chain(self.local_objects.iter()).find(|o| o.datum == datum).map(super::link::Pose::of).ok_or("no such object")?;
+        // not one that hangs on something itself, nor one the variant keeps out of a mode (Forge-managed ones only)
+        let free = self.h3_edit.anchors.iter().filter(|a| a.datum != Some(datum) && a.datum.filter(|d| !self.h3_is_fixed(*d)).and_then(|d| self.mvar_meta.get(&d))
+                .map_or(true, |m| m.h3_link.is_none() && matches!(m.h3_engine & 0x1FF, 0 | 0x1FF) && m.placement & 0x0C == 0x0C))
+            .filter_map(|a| Some((a, self.h3_anchor_pose(a)?)));
+        let (id, after) = super::link::exact_parent(free, &w, b).map(|(a, e)| (a.id, e)).filter(|x| x.1 < before - 0.01)
+            .ok_or("nothing on this map stores that angle better from here")?;
+        self.h3_attach(datum, Some(id), false)?;
+        Ok(format!("angle now stored {after:.2} degrees off instead of {before:.2}"))
+    }
+
+    /// Carry out what the Properties panel's attach row asked for, on the whole selection.
+    pub(crate) fn h3_run_link_request(&mut self, datum: u32) {
+        let Some((to, held)) = self.h3_edit.link_request.take() else { return };
+        let mut set: Vec<u32> = self.selected_set.iter().copied().filter(|d| *d != datum && self.mvar_meta.contains_key(d)).collect();
+        let to = if to == LinkTo::Here {
+            let Some(id) = self.h3_edit.anchors.iter().find(|a| a.datum == Some(datum)).map(|a| a.id) else { return };
+            LinkTo::Object(id)
+        } else {
+            set.push(datum);
+            to
+        };
+        self.push_edit_undo();
+        let (mut done, mut last, mut failed) = (0, String::new(), Vec::new());
+        for d in set {
+            if to == LinkTo::Exact {
+                match self.h3_make_exact(d) { Ok(s) => { done += 1; last = s; } Err(e) => failed.push(e) }
+                continue;
+            }
+            // "moves with it" on a selection only changes objects that are attached
+            let to = match to { LinkTo::Same => match self.mvar_meta.get(&d).and_then(|m| m.h3_link) { Some(l) => Some(l.id), None => continue }, LinkTo::Object(id) => Some(id), LinkTo::Nothing | LinkTo::Here | LinkTo::Exact => None };
+            match self.h3_attach(d, to, held) { Ok(s) => { done += 1; last = s; } Err(e) => failed.push(e) }
+        }
+        self.spawn_status = match failed.first() {
+            None if done == 1 => last,
+            None => format!("{done} objects: {last}"),
+            Some(e) => format!("{} of {} not changed: {e}", failed.len(), failed.len() + done),
+        };
+    }
+
+    /// The object `set <datum> parent <value>` names: `none`, a scenario object's datum, or its number
+    /// or name in the attach list.
+    pub(crate) fn h3_set_parent(&mut self, datum: u32, value: &str) -> Result<String, String> {
+        let v = value.trim();
+        if v.eq_ignore_ascii_case("none") { return self.h3_attach(datum, None, false); }
+        if v.eq_ignore_ascii_case("exact") { return self.h3_make_exact(datum); }
+        let (v, held) = match v.strip_suffix(" loose") { Some(r) => (r.trim(), false), None => (v, true) };
+        let d = v.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok());
+        let hit = self.h3_edit.anchors.iter().find(|a| (d.is_some() && a.datum == d) || a.name.eq_ignore_ascii_case(v)).map(|a| a.id);
+        let id = hit.ok_or_else(|| {
+            let pos = self.mvar_meta.get(&datum).map_or([0.0; 3], |m| m.pos);
+            let mut near = self.h3_parents_near(datum, pos, v);
+            if near.is_empty() { near = self.h3_parents_near(datum, pos, ""); }
+            format!("no map object '{v}'. The nearest it can be attached to: {}", near.iter().take(20).map(|(a, _)| a.name.as_str()).collect::<Vec<_>>().join(", "))
+        })?;
+        self.h3_attach(datum, Some(id), held)
+    }
+
+    /// This frame's effect particles for the viewport. #h3-effects
+    pub(crate) fn h3_draw_effects(&mut self, t: f32) {
+        let Some(c) = self.h3_scene.as_ref().map(|s| s.cache().clone()) else { return };
+        let sites: Vec<_> = self.last_objects.iter().filter_map(super::effects::Site::of).collect();
+        let view = super::effects::View::of(&self.camera);
+        let m = self.h3_edit.effects.build(&c, &sites, view, t, self.renderer.mesh_renderer(), &self.render_state.device, &self.render_state.queue);
+        self.renderer.set_particle_meshes(m);
+    }
+
+    /// Is this palette tag effect scenery (nothing but its effect to look at)?
+    pub(crate) fn h3_effect_only(&self, obj_tag: u32) -> bool {
+        super::edit::h3_tag_index(obj_tag).and_then(|t| self.h3_scene.as_ref()?.cache().tag_class(t)) == Some(*b"efsc")
+    }
+
+    /// The palette thumbnail's effect particles.
+    pub(crate) fn h3_preview_effects(&mut self, obj_tag: u32, cam: &hms_render::Camera, t: f32) {
+        let (Some(c), Some(obje)) = (self.h3_scene.as_ref().map(|s| s.cache().clone()), super::edit::h3_tag_index(obj_tag)) else { return };
+        let site = super::effects::Site { datum: 1, obje, world: glam::Mat4::from_translation(self.h3_edit.preview_at) };
+        let m = self.h3_edit.preview_effects.build(&c, &[site], super::effects::View::of(cam), t, self.renderer.mesh_renderer(), &self.render_state.device, &self.render_state.queue);
+        self.preview_renderer.set_particle_meshes(m);
+    }
+
+    /// What an object definition plays (read once per map).
+    pub(crate) fn h3_sounds_of(&mut self, tag: usize) -> Vec<super::sound::Layer> {
+        let Some(es) = self.h3_scene.as_ref() else { return Vec::new() };
+        self.h3_edit.sounds_of.entry(tag).or_insert_with(|| super::sound::sounds_of(es.cache(), tag)).clone()
+    }
+
+    /// Start (or, when it is the one playing, stop) an object definition's sound.
+    pub(crate) fn h3_toggle_sound(&mut self, tag: usize) {
+        if self.h3_edit.sound.playing() == Some(tag) { self.h3_edit.sound.stop(); return; }
+        let layers = self.h3_sounds_of(tag);
+        let Some(map) = self.h3_scene.as_ref().map(|s| s.cache().path.clone()) else { return };
+        self.h3_edit.sound.play(&map, tag, layers);
+    }
+
+    /// Play / stop button for what an object sounds like in game; nothing for a silent one.
+    pub(crate) fn h3_sound_button(&mut self, ui: &mut egui::Ui, tag: usize) {
+        let layers = self.h3_sounds_of(tag);
+        if layers.is_empty() { return; }
+        let on = self.h3_edit.sound.playing() == Some(tag);
+        let text = if !on { "\u{25b6} Play sound" } else if self.h3_edit.sound.loading() { "Loading..." } else { "\u{25a0} Stop sound" };
+        if ui.button(text).on_hover_text(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join("\n")).clicked() { self.h3_toggle_sound(tag); }
+        if let Some(e) = self.h3_edit.sound.error.as_ref() { ui.small(format!("No sound: {e}")); }
+    }
+
+    /// The palette's selected row, as an object definition tag.
+    pub(crate) fn h3_selected_item_tag(&self) -> Option<usize> {
+        if !self.h3_active { return None; }
+        self.selected_static_pal.and_then(|i| self.h3_edit.items.get(i)).map(|it| it.tag)
+    }
+
+    /// Object definition tag of an object in the editor.
+    pub(crate) fn h3_tag_of(&self, datum: u32) -> Option<usize> {
+        if !self.h3_active { return None; }
+        self.mvar_objects.iter().chain(self.local_objects.iter()).find(|o| o.datum == datum).and_then(|o| super::edit::h3_tag_index(o.primary_tag))
+    }
+
+    /// The map objects `datum` can be attached to whose name holds every word of `find`, nearest
+    /// first. One this variant deleted, or that is attached to something itself, is left out.
+    fn h3_parents_near(&self, datum: u32, pos: [f32; 3], find: &str) -> Vec<(&super::link::Anchor, f32)> {
+        let words: Vec<String> = find.split_whitespace().map(|w| w.to_lowercase()).collect();
+        let mut out: Vec<(&super::link::Anchor, f32)> = self.h3_edit.anchors.iter()
+            .filter(|a| a.offered && a.datum != Some(datum))
+            .filter(|a| { let n = a.name.to_lowercase(); words.iter().all(|w| n.contains(w)) })
+            .filter(|a| a.datum.and_then(|d| self.mvar_meta.get(&d)).map_or(true, |m| m.h3_link.is_none()))
+            .filter_map(|a| Some((a, (self.h3_anchor_pose(a)?.pos - glam::Vec3::from(pos)).length()))).collect();
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
+        out
+    }
+
+    /// Properties-panel row: which of the map's own objects this one is attached to. #h3-link
+    pub(crate) fn h3_rows_link(&self, ui: &mut egui::Ui, datum: u32, m: &ObjMeta) {
+        if self.h3_edit.anchors.is_empty() && m.h3_link.is_none() { return; }
+        if let Some(e) = self.h3_angle_error(datum) {
+            ui.label("saved angle").on_hover_text("Halo 3 stores angles in steps of 1.4 degrees, and 90 degrees falls between two of them.");
+            ui.horizontal(|ui| {
+                if e < super::link::EXACT_DEG { ui.label("exact"); } else {
+                    ui.label(format!("{e:.2}\u{b0} off"));
+                    if ui.button("Make exact").on_hover_text("Stores the angle relative to a piece of the map's scenery, where it comes out right. The object stays where it is. In online games only the host sees the exact angle. Turn the object again and you have to press this again.").clicked() {
+                        self.h3_edit.link_request.set(Some((LinkTo::Exact, false)));
                     }
                 }
             });
-            if mask == 0 { mask = 0x3FF; ui.small("a mask of none reads as every gametype"); }
-            if mask != m.h3_engine & 0x3FF || (m.h3_engine & !0x3FF) != 0 { m.h3_engine = mask; }
-            ui.small(egui::RichText::new(format!("mask 0x{:03X}", m.h3_engine)).weak());
+            ui.end_row();
+        }
+        ui.label("attached to").on_hover_text("One of the map's own objects: it starts out in this place relative to it, wherever that object is. Any object the map itself placed can be used, scenery and crates included, and you can move that object first. One you placed yourself cannot: it has no fixed identity to refer to.");
+        let name = |id: u64| self.h3_edit.anchors.iter().find(|a| a.id == id).map_or("an object this map lacks".to_string(), |a| a.name.clone());
+        ui.vertical(|ui| {
+            egui::ComboBox::from_id_salt("h3-link").width(220.0).height(320.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .selected_text(m.h3_link.map_or("nothing".into(), |l| name(l.id))).show_ui(ui, |ui| {
+                let mut find = self.h3_edit.link_search.borrow_mut();
+                ui.add(egui::TextEdit::singleline(&mut *find).hint_text("Search the map's objects").desired_width(260.0));
+                if ui.selectable_label(m.h3_link.is_none(), "nothing").clicked() {
+                    if m.h3_link.is_some() { self.h3_edit.link_request.set(Some((LinkTo::Nothing, false))); }
+                    ui.memory_mut(|q| q.close_popup());
+                }
+                for (a, dist) in self.h3_parents_near(datum, m.pos, &find) {
+                    if ui.selectable_label(m.h3_link.map_or(false, |l| l.id == a.id), format!("{}   {dist:.1} wu", a.name)).clicked() {
+                        self.h3_edit.link_request.set(Some((LinkTo::Object(a.id), m.h3_link.map_or(true, |l| l.held))));
+                        ui.memory_mut(|q| q.close_popup());
+                    }
+                }
+            });
+            let others = self.selected_set.iter().filter(|d| **d != datum && self.mvar_meta.contains_key(d)).count();
+            if others > 0 && self.h3_edit.anchors.iter().any(|a| a.offered && a.datum == Some(datum)) {
+                let text = if others == 1 { "Attach the other selected object to this".to_string() } else { format!("Attach the other {others} selected to this") };
+                if ui.button(text).clicked() { self.h3_edit.link_request.set(Some((LinkTo::Here, true))); }
+            }
+            if let Some(l) = m.h3_link {
+                let mut held = l.held;
+                if ui.checkbox(&mut held, "moves with it").on_hover_text("Held to the object and carried along. Off: it only starts out there, loose, and is carried only by objects built to carry things (Sandtrap's Behemoths).").changed() {
+                    self.h3_edit.link_request.set(Some((LinkTo::Same, held)));
+                }
+                if l.held && !super::link::held_in_range(&l.rel) {
+                    ui.colored_label(egui::Color32::from_rgb(255, 170, 60), "More than 3 units from it: other players see this in the wrong place.")
+                        .on_hover_text("Halo 3 sends a held object's place to the other players only within 3 units of the middle of what holds it, on each axis. The host still sees it here.");
+                }
+                if l.held && self.h3_edit.anchors.iter().any(|a| a.id == l.id && !a.moves && &a.class == b"mach") {
+                    ui.small("Only inner parts of that machine move, so this stays still.");
+                }
+                if l.xbox && !l.edited {
+                    ui.small("This link is stored in the Xbox 360 byte order, which the PC game does not follow.");
+                    if ui.button("Repair link").clicked() { self.h3_edit.link_request.set(Some((LinkTo::Same, l.held))); }
+                }
+            }
         });
         ui.end_row();
     }
@@ -558,21 +985,11 @@ impl App {
         (alive, self.h3_edit.scn.len().saturating_sub(alive))
     }
 
-    /// Forge's own refusals at placement (edit.rs `placement_refusal`): no free object slot, the
-    /// palette row's `maximum_allowed` reached, the budget spent. The message names which limit.
+    /// Whether a placement would fit the file (edit.rs `placement_refusal`); the message names the limit.
     pub(crate) fn h3_placement_limits(&self, it: &H3PaletteItem) -> Result<(), String> {
         let (_, v) = self.h3_scene.as_ref().and_then(|s| s.variant()).ok_or("no Halo 3 variant is open")?;
         let (used, _) = self.h3_slot_budget().ok_or("no Halo 3 variant is open")?;
-        // every live object of this palette row, loaded (by its record's quota) or new (by its row)
-        let def_of = |o: &ObjectInfo| -> Option<u32> {
-            match self.h3_edit.src.get(&o.datum) {
-                Some(r) => usize::try_from(r.quota).ok().and_then(|q| v.quotas.get(q)).map(|q| q.definition),
-                None => self.h3_edit.placed_rows.get(&o.datum).and_then(|&row| self.h3_edit.items.get(row)).map(|r| r.definition),
-            }
-        };
-        let same_row = self.mvar_objects.iter().chain(self.local_objects.iter()).filter(|o| def_of(o) == Some(it.definition)).count();
-        let (spent, max) = self.h3_live_budget().unwrap_or((0.0, 0.0));
-        match super::edit::placement_refusal(it, v.num_scenario_objects as usize, used, same_row, spent, max) {
+        match super::edit::placement_refusal(it, v.num_scenario_objects as usize, used, self.h3_same_item(it.definition).len()) {
             Some(msg) => Err(msg),
             None => Ok(()),
         }
@@ -585,23 +1002,26 @@ impl App {
         let src = self.current_variant_path.clone().or_else(|| self.new_variant_template.clone()).ok_or("no Halo 3 variant is open")?;
         if !super::mvar::is_h3_variant(&src) { return Err(format!("{} is not a Halo 3 variant", src.display())); }
         let v = parse_h3_variant(&src).map_err(|e| format!("cannot re-read the source variant: {e}"))?;
+        let settled: HashMap<u32, super::link::H3Link> = self.h3_links_now().into_iter().map(|(d, l, _)| (d, l)).collect();
         let meta: HashMap<u32, H3LiveMeta> = self.mvar_objects.iter().chain(self.local_objects.iter()).filter_map(|o| {
             let m = self.mvar_meta.get(&o.datum)?;
             let team = self.mvar_colors.get(&o.datum).map(|(t, _)| *t).unwrap_or(m.team);
-            Some((o.datum, live_meta_of(m, team, self.h3_edit.placed_rows.get(&o.datum).copied())))
+            let mut lm = live_meta_of(m, team, self.h3_edit.placed_rows.get(&o.datum).copied());
+            if let Some(l) = settled.get(&o.datum) { lm.link = Some(Some(*l)); }
+            Some((o.datum, lm))
         }).collect();
         // a blank canvas: the template's Forge objects were dropped, so its stored counts and
         // budget describe objects that are gone and are recounted rather than adjusted
         let fresh = self.current_variant_path.is_none() && self.new_variant_template.is_some();
-        let (v2, list, report) = build_h3_save_list(&v, &self.h3_edit.items, &self.h3_edit.src, &self.mvar_objects, &self.local_objects, &self.h3_edit.kept, &self.h3_edit.scn, &meta, fresh);
-        Ok(H3Built { src, source: v, v: v2, list, report })
+        let (v2, list, report, slots) = super::edit::build_h3_save(&v, &self.h3_edit.items, &self.h3_edit.src, &self.mvar_objects, &self.local_objects, &self.h3_edit.kept, &self.h3_edit.scn, &meta, fresh, &self.h3_edit.limits);
+        Ok(H3Built { src, source: v, v: v2, list, report, slots })
     }
 
     /// File > Save / Save As for a Halo 3 variant: the record list from the editor state
     /// (edit.rs `build_h3_save_list`) -> mvar.rs `save_h3_variant` into a copy of the source file,
     /// the header strings from the Variant Info panel when edited. Returns (written, not written).
     pub(crate) fn h3_save_variant_to(&self, dst: &Path) -> Result<(usize, usize), String> {
-        let H3Built { src, source: v, v: v2, list, report } = self.h3_build_save()?;
+        let H3Built { src, source: v, v: v2, list, report, slots } = self.h3_build_save()?;
         let edits = H3HeaderEdits {
             name: (self.variant_title != v.header.name).then(|| self.variant_title.clone()),
             description: (self.variant_description != v.header.description).then(|| self.variant_description.clone()),
@@ -615,13 +1035,15 @@ impl App {
         if report.unsaveable > 0 { note.push_str(&format!(" {} object(s) had no palette row and were NOT written.", report.unsaveable)); }
         if report.quotas_added > 0 { note.push_str(&format!(" {} quota(s) added to the table.", report.quotas_added)); }
         if report.scenario_deleted > 0 { note.push_str(&format!(" {} of the map's own object(s) deleted.", report.scenario_deleted)); }
+        if report.not_removed > 0 { note.push_str(&format!(" {} machine(s) or effect(s) of the map could NOT be deleted: there is no room left in the variant, or one of the map's crates is attached to something.", report.not_removed)); }
         if report.scenario_moved > 0 { note.push_str(&format!(" {} of the map's own object(s) moved or edited.", report.scenario_moved)); }
+        if report.limits_raised > 0 { note.push_str(&format!(" Raised the limit of {} item(s) so every one placed appears in game.", report.limits_raised)); }
         if !report.over_quota.is_empty() { note.push_str(&format!(" {} quota(s) are over their maximum.", report.over_quota.len())); }
-        if let Some((spent, max)) = report.over_budget { note.push_str(&format!(" Over budget ({spent:.0} / {max:.0}).")); }
         if dst.parent().and_then(|d| d.file_name()).map_or(false, |n| n.to_string_lossy().eq_ignore_ascii_case("hopper_map_variants")) {
             note.push_str(" Saved into hopper_map_variants: MCC's Custom Games list reads map_variants, so it will not appear there.");
         }
         *self.h3_edit.last_save_note.borrow_mut() = note.clone();
+        *self.h3_edit.last_save_slots.borrow_mut() = slots;
         let written = list.iter().filter(|r| r.placed).count();
         log::info!("h3 mvar: saved {written} placed objects ({} records) -> {}{}{}", list.len(), dst.display(), if edited { " (header edited)" } else { "" }, note);
         Ok((written, report.over_slot_cap + report.unsaveable))
@@ -629,7 +1051,7 @@ impl App {
 
     /// The Halo 3 save check: what a save is about to do that the user should hear about FIRST
     /// (objects past the bounds get clamped, past the slot cap or without a palette row get
-    /// dropped, a quota over its maximum, a budget overspent). `true` = the save is held and the
+    /// dropped, a quota over its maximum). `true` = the save is held and the
     /// window decides. Mirrors `h4_save_gate`.
     pub(crate) fn h3_save_gate(&mut self, action: BspWarnAction) -> bool {
         if !self.h3_active { return false; }
@@ -691,11 +1113,7 @@ impl App {
                 }
                 for (name, n, allowed) in &gate.over_quota {
                     ui.label(egui::RichText::new(format!("{name}: {n} placed, the palette allows {allowed}.")).color(orange))
-                        .on_hover_text("Forge refuses a placement past this limit; 328 of the 333 shipped variants respect it.");
-                }
-                if let Some((spent, max)) = gate.over_budget {
-                    ui.label(egui::RichText::new(format!("Over budget: {spent:.0} spent of {max:.0}.")).color(orange))
-                        .on_hover_text("Forge stops you placing past the budget; 322 of the 333 shipped variants stay within it (the rest load fine, the game just stores the cap).");
+                        .on_hover_text("The game does not create objects past this limit: the extra ones will be missing in the match.");
                 }
                 if gate.no_slot > 0 {
                     ui.label(egui::RichText::new(format!("{} object(s) have no free slot and will NOT be written: this map variant has room for {} Forge objects ({} slots minus the map's own {}).", gate.no_slot, cap, super::mvar::H3_SLOTS, super::mvar::H3_SLOTS - cap)).color(red));
@@ -742,50 +1160,39 @@ impl App {
         let Ok(v) = parse_h3_variant(path) else { return };
         let Some(es) = self.h3_scene.as_mut() else { return };
         es.set_variant(Some((path.to_path_buf(), v.clone())));
-        // match live objects to records by slot (loaded) or by position (new placements); the base
-        // map's own objects follow their slot: the file's record (deleted ones included) is theirs now
+        // every object's record is the one the save wrote for it; the base map's own objects follow
+        // their slot (the file's record, deleted ones included, is theirs now)
         let scn_slots: std::collections::HashSet<usize> = self.h3_edit.scn.iter().map(|e| e.rec.slot).collect();
-        let mut by_slot: HashMap<usize, &H3VariantObject> = v.objects.iter().filter(|o| o.placed && !scn_slots.contains(&o.slot)).map(|o| (o.slot, o)).collect();
-        let mut kept: Vec<H3VariantObject> = v.objects.iter().filter(|o| !o.placed && !scn_slots.contains(&o.slot)).cloned().collect();
-        let mut src: HashMap<u32, H3VariantObject> = HashMap::new();
-        for e in self.h3_edit.scn.iter_mut() {
+        for e in self.h3_edit.scn.iter_mut().filter(|e| e.fixed.is_none()) {
             if let Some(r) = v.objects.iter().find(|o| o.slot == e.rec.slot) { e.rec = r.clone(); }
-            if let Some(m) = self.mvar_meta.get_mut(&e.datum) { m.slot = e.rec.slot.min(0xFFFE) as u16; }
-            if self.mvar_objects.iter().chain(self.local_objects.iter()).any(|o| o.datum == e.datum) { src.insert(e.datum, e.rec.clone()); }
         }
-        let datums: Vec<u32> = self.mvar_objects.iter().chain(self.local_objects.iter()).map(|o| o.datum).filter(|d| !is_scenario_datum(*d)).collect();
-        for d in &datums {
-            let slot = self.h3_edit.src.get(d).map(|r| r.slot);
-            let rec = match slot.and_then(|s| by_slot.remove(&s)) {
-                Some(r) => Some(r.clone()),
-                None => {
-                    let pos = self.mvar_objects.iter().chain(self.local_objects.iter()).find(|o| o.datum == *d).map(|o| o.pos).unwrap_or_default();
-                    let hit = by_slot.iter().min_by(|(_, a), (_, b)| dist2(a.pos, pos).partial_cmp(&dist2(b.pos, pos)).unwrap_or(std::cmp::Ordering::Equal)).map(|(s, _)| *s);
-                    hit.filter(|s| dist2(by_slot[s].pos, pos) < 0.01).and_then(|s| by_slot.remove(&s)).cloned()
-                }
-            };
-            if let Some(r) = rec {
-                if let Some(m) = self.mvar_meta.get_mut(d) { m.slot = r.slot.min(0xFFFE) as u16; m.folder = r.quota.clamp(0, 0xFFFE) as u16; }
-                src.insert(*d, r);
-                self.h3_edit.placed_rows.remove(d);
+        let slots = std::mem::take(&mut *self.h3_edit.last_save_slots.borrow_mut());
+        let (src, kept) = super::edit::records_after_save(&v, &scn_slots, &slots, &self.h3_edit.src);
+        for d in slots.keys() {
+            let Some(r) = src.get(d) else { continue };
+            if let Some(m) = self.mvar_meta.get_mut(d) {
+                m.slot = r.slot.min(0xFFFE) as u16;
+                if !is_scenario_datum(*d) { m.folder = r.quota.clamp(0, 0xFFFE) as u16; }
             }
+            self.h3_edit.placed_rows.remove(d);
         }
-        kept.extend(by_slot.into_values().cloned());
         self.h3_edit.src = src;
         self.h3_edit.kept = kept;
     }
 }
 
-fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 { (0..3).map(|k| (a[k] - b[k]) * (a[k] - b[k])).sum() }
-
 /// The multiplayer object type's name (the tag enum; confirmed against the palette names).
 /// The `get <datum>` lines of a Halo 3 object: every property its record stores, by the names `set` takes.
+pub fn h3_physics_name(placement: u8) -> &'static str {
+    if placement & MP_PHASED != 0 { "phased" } else if placement & MP_FIXED != 0 { "fixed" } else { "normal" }
+}
+
 pub fn h3_dump_lines(m: &ObjMeta) -> String {
     let shapes = ["none", "sphere", "cylinder", "box"];
     let role = StorageRole::of(m.cached_type);
-    let sym = match m.placement & MP_SYMMETRY_MASK { 0x0C => "both", 0x04 => "symmetric", 0x08 => "asymmetric", _ => "neither" };
-    let mut s = format!("  name={}\n  object type={} ({})  team={}  respawn={}\n  symmetry={sym} unique={} placed_at_start={} flags=0x{:02X}\n  engine=0x{:03X}\n  quota={}\n",
-        m.name, m.cached_type, h3_type_name(m.cached_type), crate::forge_team_name(m.team as i32), m.respawn,
+    let sym = match m.placement & MP_SYMMETRY_MASK { 0x0C => "both", 0x04 => "symmetric", 0x08 => "asymmetric", _ => "forge" };
+    let mut s = format!("  name={}\n  object type={} ({})  team={}  respawn={}\n  physics={} symmetry={sym} unique={} placed_at_start={} flags=0x{:02X}\n  engine=0x{:03X}\n  quota={}\n",
+        m.name, m.cached_type, h3_type_name(m.cached_type), crate::forge_team_name(m.team as i32), m.respawn, h3_physics_name(m.placement),
         if m.placement & MP_UNIQUE != 0 { "on" } else { "off" }, if m.placement & MP_NOT_AT_START == 0 { "on" } else { "off" },
         m.placement, m.h3_engine, m.folder);
     match role {
@@ -795,6 +1202,7 @@ pub fn h3_dump_lines(m: &ObjMeta) -> String {
         StorageRole::None => {}
     }
     let sh = (m.boundary_shape as usize).min(3);
+    if let Some(l) = &m.h3_link { s.push_str(&format!("  attached_to={:016x} moves_with_it={} offset={:.3?}{}\n", l.id, l.held, l.rel.pos.to_array(), if l.xbox && !l.edited { " (Xbox byte order: the PC game does not follow it)" } else { "" })); }
     let names: &[&str] = match sh { 1 => &["radius"], 2 => &["radius", "top", "bottom"], 3 => &["width", "length", "top", "bottom"], _ => &[] };
     s.push_str(&format!("  shape={}", shapes[sh]));
     for (k, n) in names.iter().enumerate() { s.push_str(&format!(" {n}={:.3}wu(q{})", super::edit::boundary_wu(m.boundary[k]), m.boundary[k])); }
@@ -863,18 +1271,22 @@ pub fn h3_set_field(m: &mut ObjMeta, field: &str, value: &str) -> Result<bool, S
         "symmetry" => {
             let sym = match value.trim().to_lowercase().as_str() {
                 "both" => 0x0C, "symmetric" => 0x04, "asymmetric" => 0x08,
-                v => return Err(format!("symmetry must be both|symmetric|asymmetric, got '{v}'")),
+                "forge" | "never" => 0,
+                v => return Err(format!("symmetry must be both|symmetric|asymmetric|forge, got '{v}'")),
             };
             m.placement = (m.placement & !MP_SYMMETRY_MASK) | sym;
+        }
+        "physics" => {
+            let ph = match value.trim().to_lowercase().as_str() {
+                "normal" => 0, "fixed" => MP_FIXED, "phased" => MP_PHASED,
+                v => return Err(format!("physics must be normal|fixed|phased, got '{v}'")),
+            };
+            m.placement = (m.placement & !MP_PHYSICS_MASK) | ph;
         }
         "unique" | "unique_object" => { if h3_flag_value(value)? { m.placement |= MP_UNIQUE } else { m.placement &= !MP_UNIQUE } }
         "atstart" | "at_start" | "placed_at_start" | "on_map_at_start" => { if h3_flag_value(value)? { m.placement &= !MP_NOT_AT_START } else { m.placement |= MP_NOT_AT_START } }
         "engine" | "engines" | "gametypes" | "engine_flags" => {
-            let v = value.trim().to_lowercase();
-            m.h3_engine = if v == "all" { 0x3FF } else {
-                let n = match v.strip_prefix("0x") { Some(h) => i64::from_str_radix(h, 16).ok(), None => v.parse::<i64>().ok() };
-                match n { Some(n) if (1..=0x3FF).contains(&n) => n as u16, _ => return Err("engine takes all or a mask 1..0x3FF (bit n = gametype engine n)".into()) }
-            };
+            m.h3_engine = h3_mode_mask(value).ok_or("engine takes all, mode names (slayer,ctf,koth...) or a mask 1..0x3FF")?;
         }
         "shape" | "boundary" => {
             m.boundary_shape = match value.trim().to_lowercase().as_str() { "none" => 0, "sphere" => 1, "cylinder" => 2, "box" => 3, _ => return Err("shape must be none/sphere/cylinder/box".into()) };
@@ -893,10 +1305,19 @@ pub fn h3_set_field(m: &mut ObjMeta, field: &str, value: &str) -> Result<bool, S
     Ok(true)
 }
 
-/// Names of the 10 game-engine mask bits where the stock variants make them clear (INFERRED, not read from a
-/// table): a flag spawn / return area carries bits 0 and 6 only, a hill bit 5, a territory bit 7, an oddball spawn
-/// bit 3. The rest are unnamed rather than guessed.
-pub const H3_ENGINE_BIT_NAMES: [Option<&str>; 10] = [Some("CTF"), None, None, Some("Oddball"), None, Some("KOTH"), Some("Assault"), Some("Territories"), None, None];
+/// The game modes of the 10-bit mask, in bit order (halo3.dll sub_1800DE108: game engine -> bit; every shipped
+/// objective object carries exactly its own mode's bit, scenario.rs `engine_mask_probe`). Bit 9 has no mode.
+pub const H3_MODES: [(&str, &str); 9] = [("CTF", "ctf"), ("Slayer", "slayer"), ("Oddball", "oddball"), ("King of the Hill", "koth"), ("Juggernaut", "juggernaut"),
+    ("Territories", "territories"), ("Assault", "assault"), ("VIP", "vip"), ("Infection", "infection")];
+
+/// The mask a `set engine` value names: `all`, a number, or mode names (`slayer,ctf`).
+fn h3_mode_mask(v: &str) -> Option<u16> {
+    let v = v.trim().to_lowercase();
+    if v == "all" { return Some(0x3FF); }
+    let n = match v.strip_prefix("0x") { Some(h) => u16::from_str_radix(h, 16).ok(), None => v.parse().ok() };
+    let m = n.or_else(|| v.split([',', '+']).try_fold(0u16, |m, w| H3_MODES.iter().position(|k| k.1 == w.trim()).map(|b| m | 1 << b)))?;
+    (1..=0x3FF).contains(&m).then_some(m)
+}
 
 pub fn h3_type_name(t: u8) -> &'static str {
     const N: [&str; 24] = ["ordinary", "weapon", "grenade", "projectile", "powerup", "equipment", "light land vehicle", "heavy land vehicle",
@@ -934,9 +1355,9 @@ mod tests {
         assert_eq!(live_meta_of(&big, 8, None).shared_storage, Some(255));
         let neg = ObjMeta { cached_type: 18, spawn_seq: -4, placement: 0x04, ..Default::default() };
         assert_eq!(live_meta_of(&neg, 8, None).shared_storage, Some(0));
-        // only the four bits the engine reads leave the placement byte
+        // only the bits the engine reads leave the placement byte
         let sym = ObjMeta { cached_type: 0, placement: 0xFF, ..Default::default() };
-        assert_eq!(live_meta_of(&sym, 8, None).mp_bits, Some(0x0F));
+        assert_eq!(live_meta_of(&sym, 8, None).mp_bits, Some(0xCF));
     }
 
     /// The record's bytes land in the same fields `live_meta_of` reads them back from: load ->
@@ -945,7 +1366,7 @@ mod tests {
     fn loading_then_saving_a_record_is_the_identity_for_every_role() {
         for t in [0u8, 1, 2, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 17, 18, 20, 22, 23] {
             let m = crate::h3::edit::H3ObjMeta { name: "x".into(), quota: 3, team: 8, object_type: t, spawn_time: 30, boundary_shape: 2,
-                boundary_q: [1, 2, 3, 4], slot: 5, shared_storage: 7, mp_flags: 0x8C, game_engine_flags: 0x0A2 };
+                boundary_q: [1, 2, 3, 4], slot: 5, shared_storage: 7, mp_flags: 0x8C, game_engine_flags: 0x0A2, link: None };
             let om = obj_meta_from_h3(&m, [0.0; 3]);
             let live = live_meta_of(&om, m.team, None);
             match StorageRole::of(t) {
@@ -975,7 +1396,12 @@ mod tests {
         for (v, bits) in [("both", 0x0C), ("symmetric", 0x04), ("asymmetric", 0x08)] {
             assert_eq!(h3_set_field(&mut m, "symmetry", v), Ok(true)); assert_eq!(live(&m).mp_bits.unwrap() & MP_SYMMETRY_MASK, bits);
         }
-        assert!(h3_set_field(&mut m, "symmetry", "never").is_err());
+        assert_eq!(h3_set_field(&mut m, "symmetry", "forge"), Ok(true)); assert_eq!(live(&m).mp_bits.unwrap() & MP_SYMMETRY_MASK, 0);
+        for (v, mask) in [("slayer", 2), ("ctf, koth", 9), ("0x10", 16), ("all", 0x3FF)] { assert_eq!(h3_set_field(&mut m, "engine", v), Ok(true)); assert_eq!(m.h3_engine, mask); }
+        assert!(h3_set_field(&mut m, "engine", "ctf,golf").is_err());
+        for (v, bits) in [("fixed", MP_FIXED), ("phased", MP_PHASED), ("normal", 0)] {
+            assert_eq!(h3_set_field(&mut m, "physics", v), Ok(true)); assert_eq!(live(&m).mp_bits.unwrap() & MP_PHYSICS_MASK, bits);
+        }
         assert_eq!(h3_set_field(&mut m, "unique", "on"), Ok(true)); assert_eq!(live(&m).mp_bits.unwrap() & MP_UNIQUE, MP_UNIQUE);
         assert_eq!(h3_set_field(&mut m, "unique", "off"), Ok(true)); assert_eq!(live(&m).mp_bits.unwrap() & MP_UNIQUE, 0);
         assert_eq!(h3_set_field(&mut m, "atstart", "off"), Ok(true)); assert_eq!(live(&m).mp_bits.unwrap() & MP_NOT_AT_START, MP_NOT_AT_START);
@@ -1036,14 +1462,14 @@ mod tests {
             category: "Weapons", price: 10.0, max_allowed: 8, mp: None };
         let mut v = H3Variant::default();
         v.quotas = vec![H3Quota { definition: item.definition, maximum_allowed: 8, ..Default::default() }, H3Quota { definition: 0x0009_0001, ..Default::default() }];
-        let mk = |report: H3SaveReport| H3Built { src: std::path::PathBuf::new(), source: H3Variant::default(), v: v.clone(), list: vec![], report };
+        let mk = |report: H3SaveReport| H3Built { src: std::path::PathBuf::new(), source: H3Variant::default(), v: v.clone(), slots: HashMap::new(), list: vec![], report };
         assert!(H3SaveGate::from_built(&mk(H3SaveReport::default()), &[item.clone()]).is_clean());
         let g = H3SaveGate::from_built(&mk(H3SaveReport { over_quota: vec![(0, 9, 8), (1, 3, 2)], ..Default::default() }), &[item.clone()]);
         assert_eq!(g.over_quota, vec![("battle_rifle".to_string(), 9, 8), ("quota #1".to_string(), 3, 2)]);
         assert!(!g.is_clean());
+        assert!(H3SaveGate::from_built(&mk(H3SaveReport { over_budget: Some((9.0, 5.0)), ..Default::default() }), &[item.clone()]).is_clean(), "a match does not read the budget");
         for r in [
             H3SaveReport { out_of_bounds: vec![1], ..Default::default() },
-            H3SaveReport { over_budget: Some((9.0, 5.0)), ..Default::default() },
             H3SaveReport { over_slot_cap: 1, ..Default::default() },
             H3SaveReport { unsaveable: 1, ..Default::default() },
         ] {

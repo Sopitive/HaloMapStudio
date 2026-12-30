@@ -492,7 +492,10 @@ pub fn decode_mesh_generic(c: &H3Cache, g: &GeometryResource, m: &MeshDef, bound
     // bounds, normal snorm16x3 @0x14. UNCOMPRESSED World (cluster geometry, descriptor type 1,
     // stride 44): no bounds; pos f32x3 @0 (absolute), uv f32x2 @0xC, normal snorm16x3 @0x14... at
     // @0x14 (verified: unit 505/505 @0x14). The bounds being degenerate distinguishes them.
-    let compressed = (b.flags & 1) != 0 && b.pos_max != b.pos_min;
+    // #h3-ammo The buffer's own descriptor decides: the ammo pickups and Last Resort's dome light
+    // carry a valid bounds entry WITHOUT the flag over a kind-2 / stride-36 (compressed) buffer, and
+    // read as floats their vertices came out at 1e34.
+    let compressed = b.pos_max != b.pos_min && ((b.flags & 1) != 0 || (vb.kind == 2 && vb.stride == 36));
     let mut verts = Vec::with_capacity(vb.count as usize);
     for k in 0..vb.count as usize {
         let v = &vbytes[k * stride..k * stride + stride];

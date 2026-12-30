@@ -2520,6 +2520,15 @@ impl SceneRenderer {
         queue.write_buffer(&self.post_buf, 40, bytemuck::cast_slice(&[point.max(0.0), inherent.max(0.0)]));
         queue.write_buffer(&self.post_buf, 48, bytemuck::cast_slice(&[intensity.max(0.0)]));
     }
+    /// The HALO 3 bloom: the authored threshold curve (BLOOM_WGSL `fs_bright_h3`, selected with the
+    /// Halo 3 tone curve - call `set_h3_tone_curve(Some(..))` too) and `anti_bloom` (`cfxs +0x28`,
+    /// how far the threshold rises with the exposure stops). An authored intensity of 0 is no bloom,
+    /// not the built-in default, so it is folded into the colours.
+    pub fn set_h3_bloom(&self, queue: &wgpu::Queue, point: f32, inherent: f32, intensity: f32, anti_bloom: f32, colors: [[f32; 3]; 3]) {
+        self.set_bloom_curve(queue, point, inherent, intensity);
+        self.set_bloom_colors(queue, if intensity > 0.0 { colors } else { [[0.0; 3]; 3] });
+        queue.write_buffer(&self.post_buf, 56, bytemuck::cast_slice(&[anti_bloom.max(0.0)]));
+    }
     /// cfxs BLOOM LARGE / MEDIUM / SMALL COLOR -> the 1/64, 1/16 and 1/4 level
     /// multipliers (engine kernel_5 / bloom_add_alpha1 / add `scale` = intensity * colour).
     pub fn set_bloom_colors(&self, queue: &wgpu::Queue, c: [[f32; 3]; 3]) {
@@ -6129,7 +6138,7 @@ const BLOOM_WGSL: &str = r#"
 // bloom point / inherent / intensity (bloom.zw, bloom2.x) scale specific levels of the chain.
 // Halo 4: h4a = (highlight, inherent, self-illum weight, -), h4b = (-, -, LUT bound, H4 chain on);
 // sfx.zw = 1 / output size (the engine's stale `vs_texture_size`), bcs.w = intensity resolution scale.
-struct BPost { p: vec4<f32>, grade: vec4<f32>, bloom: vec4<f32>, bloom2: vec4<f32>, sfx: vec4<f32>, sfx2: vec4<f32>, bcl: vec4<f32>, bcm: vec4<f32>, bcs: vec4<f32>, cm0: vec4<f32>, cm1: vec4<f32>, cm2: vec4<f32>, h4a: vec4<f32>, h4b: vec4<f32> };
+struct BPost { p: vec4<f32>, grade: vec4<f32>, bloom: vec4<f32>, bloom2: vec4<f32>, sfx: vec4<f32>, sfx2: vec4<f32>, bcl: vec4<f32>, bcm: vec4<f32>, bcs: vec4<f32>, cm0: vec4<f32>, cm1: vec4<f32>, cm2: vec4<f32>, h4a: vec4<f32>, h4b: vec4<f32>, h3: vec4<f32> };
 @group(0) @binding(3) var<uniform> bpost: BPost;
 @group(0) @binding(4) var blum: texture_2d<f32>;
 // The Halo 4 colour-grading volume (post group 1): `downsample_block_bloom_2x2` variant 1 weights
@@ -6186,8 +6195,38 @@ fn bloom_inherent() -> f32 { return select(FALLBACK_INHERENT, bpost.bloom.w, bpo
 fn bloom_intensity() -> f32 { return select(FALLBACK_INTENSITY, bpost.bloom2.x, bpost.bloom2.x > 0.0); }
 // Engine per-pass store: min(4x, 8)/32 in fp16, read back x8 -> identity with a clamp at 2.0.
 const PASS_CAP: f32 = 2.0;
+// ---- Halo 3 bright pass (halo3.dll `postprocess_player_view` 0x18029C058, explicit shaders 48
+// `downsample_4x4_block_bloom` over the HDR surface and 67 over the LDR one, read from the shipped
+// DXBC in guardian.map). A THRESHOLD, not Reach's multiplier:
+//     I = dot(c, luma);  b = max(I * inherent, I - point * v);  out = c * b / I
+// with v = max(1, 2^(stops * anti_bloom)) * white / 1.4938016, so a LARGER point blooms LESS.
+// Shader 67 returns max(its own LDR result, the HDR one), which over a single HDR buffer is this.
+// The rest of the chain (gaussian, the three colour x intensity levels, the blurs) is Reach's, and
+// the composite adds the result once, unscaled. Lanes: bloom.zw = point / inherent, bloom2.z =
+// anti-bloom (a Halo 4 filmic pad), h3.y = the tone curve's white point.
+fn fs_bright_h3(uv: vec2<f32>) -> vec4<f32> {
+    // the 1/4-res pixel covers 4x4 OUTPUT pixels (8x8 supersampled HDR texels)
+    let t = 1.0 / vec2<f32>(textureDimensions(src_tex));
+    let g = bright_gain();
+    var c = vec3<f32>(1e-8);
+    for (var y = 0; y < 4; y = y + 1) {
+        for (var x = 0; x < 4; x = x + 1) {
+            let s = textureSampleLevel(src_tex, src_samp, uv + (vec2<f32>(f32(x), f32(y)) - 1.5) * 2.0 * t, 0.0).rgb;
+            c += min(max(s, vec3<f32>(0.0)) * g, vec3<f32>(8.0));
+        }
+    }
+    c *= 0.0625;
+    let white = bpost.h3.y / 1.4938016;
+    let stops = log2(max(g, 1e-6) / white);
+    let v = max(1.0, exp2(stops * bpost.bloom2.z)) * white;
+    let lum = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    let b = max(lum * bpost.bloom.w, lum - bpost.bloom.z * v);
+    return vec4<f32>(c * (max(b, 0.0) / max(lum, 1e-8)), 1.0);
+}
+
 @fragment
 fn fs_bright(i: VOut) -> @location(0) vec4<f32> {
+    if (bpost.h3.x > 0.5) { return fs_bright_h3(i.uv); }
     // 4x4 box of the exposed scene: four bilinear taps at +-1 full-res texel around the 1/4-res
     // texel centre (each tap averages 2x2). Each tap is clamped at 8 (the LDR saturate).
     let t = 1.0 / vec2<f32>(textureDimensions(src_tex));
@@ -6503,8 +6542,8 @@ mod wgsl_tests {
         assert!(src.contains("fn dps_engine("), "dps_engine helper missing");
         assert!(src.contains("dps_engine(rdotd_o * 0.5 + 0.5, bw_o, rough_lut_o)"), "object lane must use dps_engine");
         assert!(src.contains("dps_engine(rdotd * 0.5 + 0.5, bw_g, clamp(rough_lut_g, 0.0, 1.0))"), "BSP glass must use dps_engine");
-        // raw fetches left: the two slice reads inside dps_engine + the Halo 3 object path (halo3's own table)
-        assert_eq!(src.matches("textureSampleLevel(dps_lut").count(), 3, "a Reach site went back to the filtered 3D fetch");
+        // raw fetches left: the two slice reads inside dps_engine (the Halo 3 lanes no longer read this table)
+        assert_eq!(src.matches("textureSampleLevel(dps_lut").count(), 2, "a Reach site went back to the filtered 3D fetch");
         assert!(src.contains("let seed_o = raised_o * sun_col * obj_b * 0.25 * Fv * shadow;"), "the engine seed carries the shadow mask");
     }
 
@@ -6618,6 +6657,13 @@ mod wgsl_tests {
         ] {
             assert!(src.contains(needle), "missing shader hook: {needle}");
         }
+    }
+
+    /// The sky module carries a copy of the mesh module's Halo 3 atmosphere; they must stay one law.
+    #[test]
+    fn sky_fog_is_the_mesh_fog() {
+        let law = |src: &str| { let a = src.find("fn h3_fog_with(").expect("h3_fog_with"); src[a..a + src[a..].find("\n}\n").unwrap()].to_string() };
+        assert_eq!(law(crate::mesh::SKY_MESH_WGSL), law(crate::mesh::FOG_WGSL));
     }
 
     #[test]

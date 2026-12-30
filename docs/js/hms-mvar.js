@@ -515,8 +515,8 @@ function placementReach(raw) {
     isShortcut: (raw & 0x02) !== 0,
   };
 }
-// INFERRED from which objects carry only that bit on stock variants (not proven): the other bits are unnamed
-const H3_ENGINES = [[0, 'ctf'], [3, 'oddball'], [5, 'koth'], [6, 'assault'], [7, 'territories']];
+// game engine -> mask bit (halo3.dll sub_1800DE108); the field keeps its old name, `engineGamesInferred`
+const H3_ENGINES = ['ctf', 'slayer', 'oddball', 'koth', 'juggernaut', 'territories', 'assault', 'vip', 'infection'].map((n, i) => [i, n]);
 const SHAPES = ['none', 'sphere', 'cylinder', 'box'];
 const SHAPE_COUNT = [0, 1, 3, 4];
 function boundsObj(b) {

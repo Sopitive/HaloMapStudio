@@ -83,6 +83,37 @@ pub fn atmospheres(c: &H3Cache) -> Vec<(usize, usize, H3Atmosphere)> {
     out
 }
 
+/// The atmosphere settings sky materials select for themselves, in the renderer's extra slots (at most
+/// four of seven vec4s behind the scene's own setting; mesh.rs SKY_MESH_WGSL `ctl.w`). #h3-sky-fog
+#[derive(Default, Debug)]
+pub struct SkyFog { pub slots: Vec<(usize, [f32; 28])> }
+
+impl SkyFog {
+    /// The sky lane's `ctl.w` for a material.
+    pub fn lane(&mut self, c: &H3Cache, src: super::materials::H3FogSource) -> f32 {
+        use super::materials::H3FogSource as F;
+        match src {
+            F::Scene => 0.0,
+            F::None => -1.0,
+            F::Setting(i) => {
+                if let Some(k) = self.slots.iter().position(|(s, _)| *s == i) { return -2.0 - k as f32; }
+                match atmospheres(c).into_iter().find(|(_, k, _)| *k == i) {
+                    Some((_, _, a)) if a.enabled() && self.slots.len() < 4 => { self.slots.push((i, a.fog_uniform(1.0, 0.0))); -1.0 - self.slots.len() as f32 }
+                    Some((_, _, a)) if !a.enabled() => -1.0,
+                    _ => 0.0,
+                }
+            }
+        }
+    }
+    /// The whole fog uniform: the scene's setting (zeros = clear) and the extra slots.
+    pub fn uniform(&self, scene: Option<[f32; 28]>) -> [f32; hms_render::FOG_UNIFORM_LEN] {
+        let mut f = [0.0; hms_render::FOG_UNIFORM_LEN];
+        if let Some(s) = scene { f[..28].copy_from_slice(&s); }
+        for (k, (_, s)) in self.slots.iter().enumerate() { f[28 * (k + 1)..28 * (k + 2)].copy_from_slice(s); }
+        f
+    }
+}
+
 /// The atmosphere setting the map renders with: the scnr Atmosphere block's setting (its
 /// first entry's index into the sky's `skya` settings: construct -> #9 `bsp_fog`, sea level
 /// -200 with a -150 wu distance bias, so nothing inside the map fogs - the interior stays
@@ -199,13 +230,16 @@ impl H3Atmosphere {
 //          AUTO-EXPOSURE SCREEN BRIGHTNESS @0x18 **log2-encoded** (the metering key),
 //          delay @0x1C.
 //   +0x20  AUTO-EXPOSURE SENSITIVITY (flags, value)          0x08   (value @0x24)
-//   +0x28  a second instant parameter, PURPOSE UNKNOWN       0x08   (Halo 4 has no counterpart;
-//          authored 0 on most maps, 0.1/0.2/1.0 on a few campaign + Lockout settings)
+//   +0x28  EXPOSURE ANTI-BLOOM (flags, value)                0x08   (value @0x2C; Halo 4 has no
+//          counterpart; 0 on most maps, 0.1/0.2/1.0 on a few campaign + Lockout settings)
 //   +0x30  HIGHLIGHT BLOOM {bloom point}  (flags, value, max change, blend)   0x10 (value @0x34)
 //   +0x40  INHERENT BLOOM                                                     0x10 (value @0x44)
 //   +0x50  BLOOM INTENSITY                                                    0x10 (value @0x54)
 //   +0x60 / +0x70 / +0x80  BLOOM LARGE / MEDIUM / SMALL COLOUR (flags, rgb)   0x10 each
-//   +0x90  BLOOM SIZE                                                         0x10
+//   +0x90 / +0xA0 / +0xB0 / +0xC0  BLING intensity / size / angle / count
+//   +0xC4  SELF-ILLUM PREFERRED exposure (stops)                              0x10 (value @0xC8)
+//   +0xD4  SELF-ILLUM SCALE (how far it follows the exposure)                 0x10 (value @0xD8)
+// (names and offsets: halo3.dll `c_camera_fx_values::update`)
 //
 // Halo 4 is this layout MINUS the +0x28 struct and PLUS a fourth bloom parameter (self-illum),
 // which is why its offsets run 8 lower from the bloom block on. Every real parameter's flags
@@ -232,6 +266,11 @@ pub struct H3CameraFx {
     /// Auto-exposure sensitivity: the meter's blend between the log of the mean and the mean of
     /// the log (0 = geometric mean, 1 = arithmetic mean).
     pub sensitivity: f32,
+    /// How far the bloom threshold rises with the exposure stops (0 = not at all).
+    pub anti_bloom: f32,
+    /// Self-illumination exposure: `si_stops = (stops - preferred) * change + preferred`.
+    pub si_preferred: f32,
+    pub si_change: f32,
     pub bloom_point: f32,
     pub bloom_inherent: f32,
     pub bloom_intensity: f32,
@@ -243,6 +282,11 @@ pub struct H3CameraFx {
 }
 
 impl H3CameraFx {
+    /// What a scenario that names no `cfxs` gets: the shipped `globals\\default` values.
+    pub fn fallback() -> Self {
+        H3CameraFx { flags: CFXS_AUTO_ADJUST, band: [-1.0, 3.0], screen_brightness: 0.035f32.log2(), sensitivity: 0.2,
+            bloom_point: 1.2, bloom_inherent: 0.2, bloom_intensity: 0.2, bloom_colors: [[1.0; 3]; 3], ..Default::default() }
+    }
     /// The metering key (the exposed luminance the meter converges to): the tag stores log2 of
     /// it. A map that authors nothing usable (chillout: -16.6 = 1e-5) falls back to the globals
     /// default's 0.035.
@@ -272,6 +316,8 @@ fn read_cfxs(c: &H3Cache, m: usize, dflt: Option<usize>, name: String) -> H3Came
     };
     let e = src(0, 0x00);
     let sens = src(1, 0x20);
+    let mut plain = |off: usize| if d.u32_at(m + off) & 1 != 0 { dflt.map_or(m, |f| f) + off } else { m + off };
+    let (anti, si_p, si_c) = (plain(0x28), plain(0xC4), plain(0xD4));
     let pt = src(2, 0x30);
     let inh = src(3, 0x40);
     let int = src(4, 0x50);
@@ -284,6 +330,9 @@ fn read_cfxs(c: &H3Cache, m: usize, dflt: Option<usize>, name: String) -> H3Came
         band: [d.f32_at(e + 0x10), d.f32_at(e + 0x14)],
         screen_brightness: d.f32_at(e + 0x18),
         sensitivity: d.f32_at(sens + 4).clamp(0.0, 1.0),
+        anti_bloom: d.f32_at(anti + 4),
+        si_preferred: d.f32_at(si_p + 4),
+        si_change: d.f32_at(si_c + 4),
         bloom_point: d.f32_at(pt + 4),
         bloom_inherent: d.f32_at(inh + 4),
         bloom_intensity: d.f32_at(int + 4),
@@ -323,32 +372,34 @@ impl H3CameraFx {
     }
 }
 
-/// Push a Halo 3 map's post-process state to the renderer: the engine TONE CURVE and the
-/// authored bloom curve / colours. The one place the headless renderer and the GUI load share,
-/// so the two can never drift (the Reach and Halo 4 paths have the same shape: `apply_post`).
+/// Push a Halo 3 map's post-process state to the renderer: exposure meter and band, self-illum
+/// exposure, bloom, tone curve. The one place the headless renderer and the GUI load share, so the
+/// two can never drift. The lit map must be in the ENGINE's units (no bake gain).
 ///
-/// Tone curve: Halo 3's composite ends on a CUBIC, not Reach's bare gamma-2 `sqrt`
-/// (`copy_accumulation_target @ halo3.dll 0x18029A1C0`; see `set_h3_tone_curve`). HMS put every
-/// game through Reach's encode, which costs Halo 3 about 1.22x everywhere below white.
-///
-/// BLOOM IS DELIBERATELY NOT PUSHED HERE, and the reason is worth keeping. Every Halo 3 map
-/// authors a bloom curve in this same `cfxs` (point / inherent / intensity + the three pyramid
-/// colours), and HMS runs all of them on the built-in Reach defaults (0.1 / 0.0 / 0.3). But the
-/// two engines shape bloom with DIFFERENT laws, and the authored numbers do not transfer:
-///   * HMS / Reach (BLOOM_WGSL `fs_bright`): `S = 2 E (point lum(E) + inherent)` - `point` is a
-///     MULTIPLIER, so a bigger value means more bloom.
-///   * Halo 3 (`halo3.dll postprocess_player_view @0x18029C058` -> shader 48
-///     `downsample_4x4_block_bloom`): `I = luma(E)`, `bright = max(I inherent, I - point v16)`,
-///     `out.rgb = E bright / I` with `v16 = max(1, 2^(stops anti_bloom)) white / 1.4938016` -
-///     `point` is a THRESHOLD, so a bigger value means LESS bloom.
-/// Guardian authors point 1.5; fed to the Reach law that is 15x the default highlight weight,
-/// and a measured A/B put the frame mean up 1.35x on bloom alone - an artefact, not a fix. The
-/// authored values can only be used once the Halo 3 bright pass itself is ported. (The `+0x28`
-/// instant parameter is almost certainly the `anti_bloom` that law needs: the runtime orders
-/// sensitivity at `c_exposure+0x118` and anti-bloom at `+0x11C`, matching the tag's `+0x20` and
-/// `+0x28`, and the shipped values - 0 on most maps, 1.0 on Lockout - fit a 0..1 switch.)
-pub fn apply_post(renderer: &hms_render::SceneRenderer, queue: &eframe::wgpu::Queue, _x: Option<&H3CameraFx>) {
+/// * EXPOSURE (`c_screen_postprocess::downsample_generate` 0x18029AEA0 -> shader 35
+///   `exposure_downsample`): the same meter Halo 4 has, over the exposed luminance itself, so it is
+///   the renderer's Halo 4 solver with inherent 1 and no highlight / self-illum weight.
+/// * BLOOM (`postprocess_player_view` 0x18029C058): the map's own threshold curve, see BLOOM_WGSL
+///   `fs_bright_h3`. The three pyramid levels take intensity x colour once each; the composite adds
+///   the sum unscaled (shipped DXBC of shader 18: `add r0, bloom, surface`).
+/// * TONE CURVE: Halo 3's composite ends on a CUBIC, not Reach's bare gamma-2 `sqrt`
+///   (`copy_accumulation_target` 0x18029A1C0; see `set_h3_tone_curve`).
+pub fn apply_post(renderer: &mut hms_render::SceneRenderer, queue: &eframe::wgpu::Queue, x: Option<&H3CameraFx>) {
+    let dflt = H3CameraFx::fallback();
+    let x = x.unwrap_or(&dflt);
+    renderer.set_h4_filmic(queue, None);
+    renderer.set_h4_bloom(queue, false);
     renderer.set_h3_tone_curve(queue, Some(H3_WHITE_POINT));
+    renderer.set_h3_bloom(queue, x.bloom_point, x.bloom_inherent, x.bloom_intensity, x.anti_bloom, x.bloom_colors);
+    let (lo, hi) = if x.auto() { x.gain_range() } else { let g = exposure_of_stops(x.manual); (g, g) };
+    renderer.set_fixed_exposure(queue, std::env::var("HMS_EXPO_FIXED").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0));
+    renderer.set_exposure(queue, 1.0);
+    // key 1.0: the meter writes log2(key) - stops, so the post's key / 2^meter = 2^stops
+    renderer.set_exposure_band_abs(queue, 1.0, lo, hi);
+    renderer.set_h4_meter(queue, Some([0.0, 1.0, 0.0, x.sensitivity, x.key().log2()]));
+    // the renderer's law is 2^((1 - s)(P - e)) with e = log2(gain / (key x 10)); the engine's e is
+    // the stops, gain = 2^stops x H3_EXPOSURE_SCALE
+    renderer.set_illum_exposure(Some((x.si_preferred + (H3_EXPOSURE_SCALE / 10.0).log2(), x.si_change)));
 }
 
 /// The tags whose meta holds a reference to a `skya` tag (a probe helper: the referrer scan).
@@ -494,5 +545,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Valhalla's dome takes its own `haze_skydome`, and the sun disk none.
+    #[test]
+    fn sky_materials_pick_their_own_atmosphere() {
+        use super::super::materials::{load_material, H3FogSource};
+        let Some(p) = super::super::cache::maps_dir().map(|d| d.join("riverworld.map")).filter(|p| p.is_file()) else { return };
+        let c = H3Cache::open(&p).expect("open");
+        let of = |leaf: &str| load_material(&c, c.find_tags(b"rmsh").into_iter().find(|t| { let n = c.tag_name(*t); n.contains("\\sky\\") && n.ends_with(leaf) }).unwrap()).fog;
+        assert_eq!(of("\\skydome"), H3FogSource::Setting(1));
+        assert_eq!(of("\\sun_ring"), H3FogSource::None);
+        assert_eq!(of("\\clouds_patchy"), H3FogSource::Scene);
+        let mut f = SkyFog::default();
+        assert_eq!([f.lane(&c, H3FogSource::Setting(1)), f.lane(&c, H3FogSource::Setting(3)), f.lane(&c, H3FogSource::Setting(1)), f.lane(&c, H3FogSource::None)], [-2.0, -3.0, -2.0, -1.0]);
+        let u = f.uniform(None);
+        assert_eq!((u[15], u[28 + 15], u[56 + 15], u[84 + 15]), (0.0, 2.0, 2.0, 0.0));
     }
 }

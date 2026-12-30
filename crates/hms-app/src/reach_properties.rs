@@ -43,10 +43,13 @@ impl Properties<'_> {
             "location_name" => return Err("location_name requires cached_type 19".into()),
             "parent" | "spawn_rel" => {
                 let slot = int(-1, 650)?;
-                if slot == self.slot as i32 {
-                    return Err("an object cannot be its own parent".into());
+                // haloreach.dll drops a parented record when it loads the variant (c_map_variant::
+                // rebuild_from 0x18006C56B copies only records whose parent is -1) and never creates
+                // one (0x18006EF15), so a parent can only be taken away. #reach-parent
+                if slot >= 0 {
+                    return Err("Reach does not load an object that has a parent: it would be missing in game. Only -1 (none) can be set".into());
                 }
-                *self.parent = slot;
+                *self.parent = -1;
             }
             _ => *self.placement = edit_flags(*self.placement, field, value)?,
         }
@@ -110,9 +113,15 @@ fn placement_fields_are_independent() {
         for (mode, bits) in [("normal", 0), ("fixed", 64), ("phased", 192)] {
             assert_eq!(edit_flags(old, "physics", mode), Ok(old & 63 | bits));
         }
-        assert_eq!(edit_flags(old, "at_start", "off"), Ok(old | 16));
-        assert_eq!(edit_flags(old, "at_start", "on"), Ok(old & !16));
+        assert_eq!(edit_flags(old, "at_start", "off"), Ok(old | 2));
+        assert_eq!(edit_flags(old, "at_start", "on"), Ok(old & !2));
         assert_eq!(edit_flags(old, "symmetry", "both"), Ok(old | 12));
+        // #placement-bits: the engine's own order, bit 0 first
+        for (field, bit) in [("unique_spawn", 1), ("shortcut", 16), ("hide_unless_required", 32)] {
+            assert_eq!(edit_flags(old, field, "on"), Ok(old | bit));
+        }
+        assert_eq!(edit_flags(old, "symmetry", "symmetric"), Ok(old & !12 | 4));
+        assert_eq!(edit_flags(old, "symmetry", "asymmetric"), Ok(old & !12 | 8));
     }
     assert!(edit_flags(12, "physics", "floating").is_err());
 }

@@ -75,8 +75,7 @@ pub fn headless_run(map_path: &str, out: &str, w: u32, h: u32) -> Result<()> {
         stats
     };
 
-    // Sun + neutral tints, fixed exposure (no cfxs meter yet, so the engine auto-exposure is
-    // bypassed - HMS_EXPO_FIXED overrides). With the bake bound every lit vertex carries alpha 0,
+    // Sun + neutral tints (HMS_EXPO_FIXED replaces the map's metered exposure). With the bake bound every lit vertex carries alpha 0,
     // so the placeholder sun only reaches BSPs without a lightmap.
     renderer.set_sun_dir(placeholder_sun_dir());
     renderer.set_scene_tints([1.0; 3], [1.0; 3]);
@@ -89,11 +88,12 @@ pub fn headless_run(map_path: &str, out: &str, w: u32, h: u32) -> Result<()> {
         logln!("h3 fog uniform: {:?}", &f[..28]);
         renderer.set_fog(&queue, &f);
     }
-    renderer.set_fixed_exposure(&queue, stats.expo);
-    // the map's own post-process state: the Halo 3 tone curve + the authored bloom curve #h3-expo
-    super::lighting::apply_post(&renderer, &queue, stats.camera_fx.as_ref());
+    // the map's own post-process state: exposure meter, bloom, tone curve #h3-expo
+    super::lighting::apply_post(&mut renderer, &queue, stats.camera_fx.as_ref());
     let (bmin, bmax) = stats.frame_bounds();
     let mut cam = crate::h4::render::build_camera(bmin, bmax);
+    // the editor's own far plane: the sky domes reach 7560 units, and a nearer plane cuts them out
+    cam.far = cam.far.max(hms_render::Camera::default().far);
     // land at a spawn like the GUI (spawn_camera.rs; no soup here, so the pose is used raw)
     if std::env::var("HMS_CAM").is_err() {
         match super::edit_scene::spawn_camera_for(&loaded.cache, loaded.variant.as_ref(), Some((bmin, bmax)), None, None) {
@@ -102,7 +102,16 @@ pub fn headless_run(map_path: &str, out: &str, w: u32, h: u32) -> Result<()> {
         }
     }
     logln!("camera pos {:?} yaw {:.1} pitch {:.1} far {:.0}", cam.pos.to_array(), cam.yaw.to_degrees(), cam.pitch.to_degrees(), cam.far);
-    for _ in 0..3 { renderer.render(&device, &queue, &cam, 0.0); }
+    // the variant's effects at scene time HMS_TIME (like the Reach path). #h3-effects
+    let t = std::env::var("HMS_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0f32);
+    if let Some(v) = &loaded.variant {
+        let sites: Vec<_> = super::mvar::resolve_placed(&loaded.cache, v).0.into_iter().map(|(obje, world, slot)| super::effects::Site { datum: slot as u32, obje, world }).collect();
+        let mut fx = super::effects::H3Effects::default();
+        let m = fx.build(&loaded.cache, &sites, super::effects::View::of(&cam), t, renderer.mesh_renderer(), &device, &queue);
+        logln!("h3 effects: {} live particles in {} batches", fx.live, m.len());
+        renderer.set_particle_meshes(m);
+    }
+    for _ in 0..3 { renderer.render(&device, &queue, &cam, t); }
 
     // HMS_HDR_DUMP=<path.f32> (diagnostic, print/write-only): the linear pre-tonemap HDR frame
     // (RGBA f32, row-major) - the one measurement of the lit scene that the exposure chain cannot

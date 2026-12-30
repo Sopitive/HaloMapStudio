@@ -90,7 +90,8 @@ impl crate::App {
                         variant_sid: 0,
                         spot: [it.block as u32, it.entry as u32, 0],
                         price: it.price as f64,
-                        max_allowed: it.max_allowed,
+                        // what a quota can hold: a save raises Forge's own maximum
+                        max_allowed: 255,
                     }
                 })
                 .collect();

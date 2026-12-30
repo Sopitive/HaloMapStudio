@@ -30,12 +30,9 @@
 //!   color_mask (8)          base.rgb x (detail.rgb x DM) x tint(mask)     [albedo_fx_color_mask.wgsl:34-47]
 //!   two_detail_black_point  as two_detail, alpha through apply_black_point [albedo_fx_two_detail_black_point.wgsl:24-47]
 //!
-//! Why offline and not in the shader: the shared mesh shader carries ONE detail sampler and no
-//! base-alpha blend, and it is also Reach's and Halo 4's - adding three samplers to it would put
-//! every other game's BSP through a new code path. Compositing into the uploaded texture keeps
-//! the change inside `h3/`. The cost is resolution: a detail map that tiles 8x over the base is
-//! resolved at base resolution, so its fine grain is softened (the same trade the Reach detail
-//! bake makes). The COLOUR, which is what was missing, is exact.
+//! Opaque and alpha-tested BSP surfaces no longer come here: the renderer runs these laws per
+//! pixel (mesh.rs `h3_bsp_shade`). Only the blended lanes (glass, decals) still compose offline,
+//! at the base map's resolution, from detail maps averaged down to it.
 //!
 //! Space: the mesh shader samples a NON-sRGB view and does `pow(rgb, 2.2)` itself (mesh.rs
 //! `mesh_shade`), so this module decodes bytes with `^2.2`, runs the law in linear, saturates
@@ -77,6 +74,26 @@ impl Img {
     }
 }
 
+impl Img {
+    /// Half-size copies (2x2 box) until one source texel covers at most one output texel: `scale` =
+    /// source texels per output texel. Reading mip 0 there instead kept one texel in N, which is noise.
+    fn minified(self: std::sync::Arc<Self>, scale: f32) -> std::sync::Arc<Self> {
+        let mut img = self;
+        let mut s = scale;
+        while s > 1.5 && (img.w > 1 || img.h > 1) {
+            let (w, h) = ((img.w / 2).max(1), (img.h / 2).max(1));
+            let mut px = vec![0u8; w as usize * h as usize * 4];
+            for y in 0..h as usize { for x in 0..w as usize { for k in 0..4 {
+                let at = |dx: usize, dy: usize| img.px[((y * 2 + dy).min(img.h as usize - 1) * img.w as usize + (x * 2 + dx).min(img.w as usize - 1)) * 4 + k] as u32;
+                px[(y * w as usize + x) * 4 + k] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
+            } } }
+            img = std::sync::Arc::new(Img { w, h, px });
+            s *= 0.5;
+        }
+        img
+    }
+}
+
 /// Decode a `bitm`'s mip 0 to RGBA8. BC1 / BC2 / BC3 and the two 32-bit uncompressed layouts -
 /// every format a Halo 3 BSP albedo / detail map actually uses (the sweep in
 /// `materials::tests` sees only 0x0B, 0x0E and 0x10 on colour parameters).
@@ -85,7 +102,7 @@ pub fn decode_rgba(c: &H3Cache, tag: usize) -> Option<Img> {
     decode_rgba_bytes(&info, &bytes)
 }
 
-fn decode_rgba_bytes(info: &BitmapInfo, bytes: &[u8]) -> Option<Img> {
+pub(super) fn decode_rgba_bytes(info: &BitmapInfo, bytes: &[u8]) -> Option<Img> {
     if info.kind != 0 || info.w == 0 || info.h == 0 { return None; }
     let (w, h) = (info.w as u32, info.h as u32);
     let n = (w as usize) * (h as usize) * 4;
@@ -101,6 +118,16 @@ fn decode_rgba_bytes(info: &BitmapInfo, bytes: &[u8]) -> Option<Img> {
                 let s = &bytes[o * 4..o * 4 + 4];
                 p[0] = s[2]; p[1] = s[1]; p[2] = s[0];
                 p[3] = if info.format == 0x0A { 255 } else { s[3] };
+            }
+        }
+        // A8 (alpha only) / Y8 (luminance) / AY8 (one value in both)
+        0x00 | 0x01 | 0x02 => {
+            if bytes.len() < n / 4 { return None; }
+            for (o, p) in px.chunks_exact_mut(4).enumerate() {
+                let v = bytes[o];
+                let y = if info.format == 0x00 { 255 } else { v };
+                p[0] = y; p[1] = y; p[2] = y;
+                p[3] = if info.format == 0x01 { 255 } else { v };
             }
         }
         _ => return None,
@@ -223,6 +250,12 @@ pub fn composite(c: &H3Cache, m: &H3Material, cache: &mut HashMap<usize, Option<
 
     let opt = m.albedo_opt();
     let base_xf = m.xform("base_map");
+    let fit = |l: Option<(std::sync::Arc<Img>, [f32; 4])>| l.map(|(img, xf)| {
+        let ax = |t: f32, b: f32, n: u32, o: u32| (if t.abs() > 1e-6 { t } else { 1.0 } / if b.abs() > 1e-6 { b } else { 1.0 }).abs() * n as f32 / o.min(MAX_DIM).max(1) as f32;
+        let s = ax(xf[0], base_xf[0], img.w, base.w).max(ax(xf[1], base_xf[1], img.h, base.h));
+        (img.minified(s), xf)
+    });
+    let (d1, d2, d3, dov, cmask) = (fit(d1), fit(d2), fit(d3), fit(dov), fit(cmask));
     // The composite resolves at the BASE map's grid: the base xform is the UV the mesh shader
     // already applies to this texture, so the output stays a drop-in replacement for base_map
     // and every detail is re-projected onto it.

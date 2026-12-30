@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.8.0 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.0 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -121,7 +121,7 @@ cursor with the usual axis locks, magnet snapping and precision modifier, droppi
 <kbd>R</kbd> rotates the group the same way, and <kbd>Esc</kbd> puts it back.</p>
 <p>A prefab that <strong>does not fit</strong> places <strong>nothing at all</strong> and says why &mdash; it never leaves
 half a structure behind. The three limits checked first are the variant's object <strong>slots</strong> (651, or 640 on
-Halo&nbsp;3), the palette entry's <strong>maximum allowed</strong> count, and the canvas <strong>budget</strong>; the
+Halo&nbsp;3), the palette entry's <strong>maximum allowed</strong> count (255 on Halo&nbsp;3, whose own maximum a save raises), and the canvas <strong>budget</strong>; the
 message names the limit and the numbers. (Reach's Forge palette carries no prices or per-piece limits that HMS can read
 offline, so on Reach only the slot count applies, and the report says so rather than printing a number nobody can
 trust.) Both checks can be switched off in the panel.</p>
@@ -225,10 +225,10 @@ positions are relative to the prefab's anchor:</p>
 <tr><td><code>flags</code></td><td>Two checkboxes, <strong>SCALED</strong> and <strong>SHADOW</strong>, each tagged <em>(auto)</em> while it follows its rule or <em>(set)</em> once you have overridden it. Right-click a box to go back to automatic. See <a href="#flags">below</a>.</td></tr>
 <tr><td><code>respawn (s)</code></td><td>Respawn time in seconds.</td></tr>
 <tr><td><code>label</code></td><td>Pick an existing Forge label, or type a name and press <strong>＋ name</strong> to create and assign a new one.</td></tr>
-<tr><td><code>parent</code></td><td>Attach the object to another object (by slot).</td></tr>
-<tr><td><code>placement</code></td><td><em>physics</em> (normal / fixed / phased), <em>symmetry</em> (never / symmetric / asymmetric / both), and the flags <em>placed at start</em>, <em>game-type specific</em>, <em>unique spawn</em>, <em>shortcut</em>.</td></tr>
+<tr><td><code>parent</code></td><td>Halo 4: attach the object to another object (by slot). Reach: shown only when a file has one, with a button to remove it, because Reach does not load objects that have a parent.</td></tr>
+<tr><td><code>placement</code></td><td><em>physics</em> (normal / fixed / phased), <em>symmetry</em> (never / symmetric / asymmetric / both), and the flags <em>placed at start</em>, <em>game-type specific</em>, <em>unique spawn</em>, <em>shortcut</em>. With <em>placed at start</em> off, the object arrives once its respawn time has passed (vehicles, weapons, equipment and crate-type pieces; never if the time is 0). <em>shortcut</em> objects only appear when the gametype turns shortcuts on.</td></tr>
 <tr><td><code>boundary</code> / <code>boundary vals</code></td><td>Shape (none / sphere / cylinder / box) and its raw size values (0–2047).</td></tr>
-<tr><td><code>weapon clips</code>, <code>channel</code> + passability, <code>location name</code></td><td>Shown only for weapons, teleporters (Alpha…Zulu channel; Projectiles / Flying vehicles / Heavy land vehicles / Light land vehicles / Players) and named locations respectively.</td></tr>
+<tr><td><code>weapon clips</code>, <code>channel</code> + passability, <code>location name</code></td><td>Shown only for weapons, teleporters (Alpha…Zulu channel, plus on Reach six extra ones Forge cannot pick; Light land vehicles / Heavy land vehicles / Flying vehicles / Projectiles / Players) and named locations respectively.</td></tr>
 <tr><td><code>position</code></td><td>X, Y, Z in world units (drag or type).</td></tr>
 <tr><td><code>rotation</code></td><td>X, Y, Z in <strong>degrees</strong>: X = roll, Y = pitch (positive = nose down), Z = yaw, right-hand rule — the same convention as the script <code>rotate</code> command. Typing a <kbd>-</kbd> <strong>anywhere</strong> in the field flips the sign (<code>90 -</code> = <code>-90</code>), and a trailing <code>deg</code> or <code>°</code> is accepted; the same goes for the <code>position</code> and raw forward / up fields.</td></tr>
 <tr><td><em>raw forward / up (advanced)</em></td><td>The underlying orientation vectors and their lengths, with <em>reset to unit</em> to normalise them. Stretched/skewed vectors preview in the viewer but are not yet written to the file.</td></tr>
@@ -243,12 +243,25 @@ positions are relative to the prefab's anchor:</p>
 <tr><td><code>object type</code></td><td>The multiplayer object type (read-only; the palette row dictates it).</td><td></td></tr>
 <tr><td><code>spare clips</code> / <code>teleporter channel</code> / <code>spawn order</code></td><td>One row, named for the object's type: weapons and grenades have spare clips, teleporters a channel (0–255), spawn points and objective objects a spawn order (0–255; 255 is "none" on stock spawns). They share one stored byte.</td><td><code>clips</code> · <code>channel</code> · <code>spawn_order</code></td></tr>
 <tr><td><code>respawn (s)</code></td><td>Respawn time, 0–255 seconds.</td><td><code>respawn</code></td></tr>
-<tr><td><code>symmetry</code></td><td>both / symmetric / asymmetric (the Forge menu's three choices).</td><td><code>symmetry</code></td></tr>
+<tr><td><code>symmetry</code></td><td>both / symmetric / asymmetric (the Forge menu's three choices), and <strong>Forge only</strong>: the object is there while editing and never in a match. Not offered on the map's own objects.</td><td><code>symmetry</code></td></tr>
 <tr><td><code>placement</code></td><td><em>placed at start</em> (the Forge menu's "on map at start"; stored inverted) and <em>unique</em> (the menu's "unique object").</td><td><code>atstart</code> · <code>unique</code></td></tr>
-<tr><td><code>game types</code></td><td>The record's 10-bit mask of the gametype engines the object appears in (all ten by default). The Forge menu does not offer it; stock maps use it to keep, say, CTF spawns out of Slayer. Five of the bits are labelled by what they do on the stock variants; the rest are numbered.</td><td><code>engine</code></td></tr>
+<tr><td><code>run-time minimum</code> / <code>run-time maximum</code></td><td>Weapons, vehicles, equipment and crates; one pair for all objects of the item. Below the minimum an object skips its respawn time; no more respawn at the maximum (0 = none). The maximum follows the number placed until you change it. Unlike Forge, HMS lets the minimum go above that number and the maximum below it. With <em>unique</em> on, both count for each object by itself.</td><td><code>runtime_min</code> · <code>runtime_max</code></td></tr>
+<tr><td><em>one at a time, moving between its places</em></td><td>Only one of the item exists in a match, and each new one appears at the place that has waited longest. Sets both limits to 1 and turns <em>placed at start</em> off for all of them.</td><td><code>rotate on|off</code></td></tr>
+<tr><td><code>saved angle</code></td><td>How far off the file keeps the object's angle: Halo 3 stores angles in steps of 1.4&deg;, and 90&deg; falls between two. <em>Make exact</em> stores it relative to a piece of the map's scenery instead (it shows up under <em>attached to</em>), for the whole selection. Press it again after turning the object. Online, only the host sees the exact angle.</td><td><code>parent exact</code></td></tr>
+<tr><td><code>game modes</code></td><td>The modes the object exists in: CTF, Slayer, Oddball, King of the Hill, Juggernaut, Territories, Assault, VIP, Infection (all by default). The Forge menu does not offer it. With it one map can have a different layout for each mode. In Forge the game may hide an object that is not in every mode.</td><td><code>engine</code></td></tr>
 <tr><td><code>boundary</code> / <code>size (wu)</code></td><td>Shape and its sizes in <strong>world units</strong> (the file keeps 16 bits over 0–60 wu, so a size snaps to 0.001 wu). Sphere: radius; cylinder: radius, top, bottom; box: width, length, top, bottom.</td><td><code>shape</code> · <code>radius</code> <code>width</code> <code>length</code> <code>top</code> <code>bottom</code> · <code>b0</code>…<code>b3</code></td></tr>
 </table></div>
-<p>Not shown on Halo 3 because the record has no field for it: <em>color</em> (a Halo 3 object only has a team), <em>label</em> and <em>parent</em> (labels are Reach and later), <em>cached type</em>, <em>teleporter passability</em>, and <em>scale</em> / <em>SCALED</em> (there is no spawn-sequence size). <code>set</code> refuses those names on a Halo 3 object with that reason. The flags byte's upper four bits and the slot flags are kept exactly as found.</p>
+<p><strong>Parts of the map.</strong> Man cannons, lifts, doors, gates, machines, scenery, effects and sounds that Forge
+itself cannot touch can be selected and <strong>deleted</strong>; the game then leaves them out of the map. Moving one,
+or its <em>Edit</em> button, replaces it with a copy you can edit like any Forge object (at normal size: Halo 3 stores
+no size). A few have no copy and can only be deleted. A copied or placed
+<em>machine</em> never turns or opens, because the game only starts the map's own. To get a second moving one, attach
+it (<em>moves with it</em>) to one that turns as a whole, such as Last Resort's wheel: on the same axle it spins along,
+to the side it swings around. Machines, sounds and effects need spare object slots, so on a very full map (Icebox) some of them
+cannot be deleted; saving says so. Saving the map again from the game's own Forge brings back deleted machines,
+sounds and effects, so make those deletions last. An object held by another (<em>moves with it</em>) has to be within
+3 units of its middle on each axis, or the other players see it in the wrong place; the panel warns about it.</p>
+<p>Not shown on Halo 3 because the record has no field for it: <em>color</em> (a Halo 3 object only has a team), <em>label</em> (labels are Reach and later), <em>cached type</em>, <em>teleporter passability</em>, and <em>scale</em> / <em>SCALED</em> (there is no spawn-sequence size). <code>set</code> refuses those names on a Halo 3 object with that reason. The flags byte's upper four bits and the slot flags are kept exactly as found.</p>
 <p>Below the grid the panel lists the object's material (diffuse and emissive bitmap tags, blend mode) for reference. Every property edit is undoable.</p>
 <p>The fields that belong to the <em>variant</em> rather than to one object - its name, ids, budget, world bounds and the per-piece quota table - live in the left panel's <em>Variant properties</em> group; see <a href="maps-and-variants.html#properties">Variant properties</a>.</p>
 
@@ -373,7 +386,7 @@ Halo 4 one.</p></div>
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.8.0 source (2026-11-03). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.0 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

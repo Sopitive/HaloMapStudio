@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.8.0 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.0 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -44,7 +44,73 @@
 <h1>Changelog</h1>
 <p class="lead">Release notes are published alongside each build on <a href="https://github.com/Sopitive/HaloMapStudio/releases">GitHub Releases</a>. This page summarises them.</p>
 
-<h2>v1.8.0 — 2026-11-03 <span class="tag">current</span></h2>
+<h2>v1.9.0 — 2026-12-30 <span class="tag">current</span></h2>
+<p><strong>A big Halo 3 update. Maps look much closer to the game: the heavy bloom and the grain are gone. You can place objects that are not in the Forge palette, attach things to the map's own machinery, delete parts of the map Forge cannot touch, and hear sounds and see effects in the editor. Several bugs that lost objects, brought deleted ones back or set the wrong flag are fixed.</strong></p>
+<p class="note"><strong>Please check some older variants.</strong> The Halo 3 game mode boxes, the Reach and Halo 4 placement flags and the Reach teleporter passability boxes were wired to the wrong setting in earlier versions. Opening a file does not change it, but objects you set with those boxes will now show what they really have.</p>
+
+<h3>Halo 3 rendering</h3>
+<ul>
+  <li><strong>Bloom follows the game's own rule.</strong> Halo 3 maps were using Reach's bloom, which made everything bright glow.</li>
+  <li><strong>The graininess is gone.</strong> Bump maps were read wrongly, which put speckle on lit surfaces. Panels, rock and terrain now show their real relief.</li>
+  <li><strong>Lighting on small pieces and glass is right.</strong> Part of their stored light was ignored, which gave pink or rainbow glass on Last Resort and wrong brightness elsewhere.</li>
+  <li><strong>Shiny surfaces use Halo 3's own material formulas</strong> instead of Reach's.</li>
+  <li><strong>Brightness adjusts per map</strong> within the limits its author set, so snow and pale crates no longer blow out.</li>
+  <li><strong>Skies get the map's haze,</strong> so Valhalla has a daytime sky.</li>
+  <li><strong>Holograms, lift beams, plasma and shield fields draw as themselves</strong> instead of a grey placeholder or an opaque card. Objects with nothing to see show a yellow marker cube you can click.</li>
+  <li><strong>Ammo pickups and Last Resort's dome light</strong> no longer have corrupt geometry.</li>
+</ul>
+
+<h3>Halo 3 editing</h3>
+<ul>
+  <li><strong>Place objects that are not in the Forge palette (experimental).</strong> "Map objects (not in Forge)" lists what the map itself uses, and "Beyond the palette" lists further objects such as machines, controls and creatures. They save into an ordinary .mvar and depend on the exact map file.</li>
+  <li><strong>Effects and sounds in the palette (experimental):</strong> lift beams, steam, sparks, coloured lights, waterfalls and ambient sounds the map contains but Forge does not offer.</li>
+  <li><strong>Hear and see them in the editor.</strong> Objects that make noise have a Play button, and particle effects play in the view and in the palette thumbnail. Beams, contrails, light shafts and distortion are not drawn yet.</li>
+  <li><strong>Delete parts of the map Forge cannot touch:</strong> man cannons, lifts, doors, gates, machines, parked ships and the map's own sounds and effects. Moving one, or the Edit button, replaces it with a copy you can edit. A copied machine does not run.</li>
+  <li><strong>Attach objects to the map's own objects,</strong> such as Sandtrap's Behemoths or Longshore's bridge, and have them ride along. Works on objects the map placed, not ones placed in Forge. Too far from the parent (3 units on an axis) gives a warning, because other players would see them in the wrong place.</li>
+  <li><strong>Place past Forge's limits.</strong> The per-item maximum and the budget no longer stop you, and saving raises the limit in the file (up to 255 of an item; the 640 object slots stay).</li>
+  <li><strong>Exact angles.</strong> Anything turned 90 degrees ended up 0.7 degrees off. The Object panel shows the error and "Make exact" fixes it. Online, only the host sees the exact angle.</li>
+  <li><strong>A different layout for each game mode,</strong> with all nine modes named, plus Forge-only objects that are never there in a match.</li>
+  <li><strong>Fixed and phased physics, run-time minimum and maximum, and "one at a time, moving between its places"</strong> can be set on an object. The run-time settings have not been tried in the game.</li>
+</ul>
+
+<h3>Reach</h3>
+<ul>
+  <li><strong>Six more teleporter channels:</strong> the list goes past Zulu to Extra 1 - Extra 6.</li>
+  <li><strong>A recording MCC is still writing can be read on Windows with administrator rights.</strong> HMS offers to relaunch as administrator; nothing is elevated unless you click it. Not yet run on a real Windows machine.</li>
+  <li><strong>New command line tools</strong> for map makers: read a map's scenario (--scn), verify and patch a map file (--cache), read loose source tags (--tag), and build geometry, collision and lightmaps (--geom, --coll, --lightmap).</li>
+</ul>
+
+<h3>Fixed</h3>
+<ul>
+  <li><strong>Halo 3 game modes had wrong names.</strong> What was called Oddball is King of the Hill, KOTH is Territories and Territories is VIP.</li>
+  <li><strong>Reach and Halo 4: placement flags did what a different flag says.</strong> Placed at start, shortcut, unique spawn, game-type specific, symmetric and asymmetric were each wired to the wrong bit.</li>
+  <li><strong>Reach teleporter passability boxes were in the wrong order.</strong> Ticking Projectiles blocked players instead.</li>
+  <li><strong>Reach: the "parent" setting made objects disappear in game.</strong> HMS no longer offers it, and an object that has a parent gets a button to remove it.</li>
+  <li><strong>Saving a Reach variant could attach an object to the wrong parent.</strong></li>
+  <li><strong>Objects could be missing when a map was driven by a script or the MCP server.</strong></li>
+  <li><strong>Halo 3: attached objects you deleted kept coming back</strong> in every later save.</li>
+  <li><strong>Halo 3: undoing the deletion of a map object after saving</strong> now really brings it back in the next save.</li>
+  <li><strong>Halo 3: objects already attached to a map object stand where the game puts them,</strong> and links the PC game ignores get a "Repair link" button.</li>
+  <li><strong>Halo 3: items added in HMS were saved without a run-time maximum,</strong> so spares could keep spawning.</li>
+  <li><strong>Halo 3 and Halo 4 maps no longer fail to open at startup</strong> when the last variant was for a different map.</li>
+  <li><strong>The Ctrl magnet works on a fresh duplicate.</strong> All games.</li>
+  <li><strong>File &gt; New no longer carries over hidden objects</strong> from the variant that was open before.</li>
+  <li><strong>Reach symmetry "never" does not exist.</strong> The game treats it as both, and HMS now says so.</li>
+</ul>
+
+<h3>Removed</h3>
+<ul>
+  <li><strong>All live-game injection code.</strong> Halo Map Studio works on files only. Released builds never had it switched on, so nothing changes for you.</li>
+</ul>
+
+<h3>Known limitations</h3>
+<ul>
+  <li>Halo 3: spawn point glow is very bright up close, some water is a flat colour, terrain has no shine, objects cast no shadows, and highlights on some metals are approximate.</li>
+  <li>Test mode and Theater are still experimental.</li>
+  <li>The Windows build was made on Linux and has not been run on a real Windows machine.</li>
+</ul>
+
+<h2>v1.8.0 — 2026-11-03</h2>
 <p><strong>Saving now shows what the game will load, and there is a map variant viewer for the web. Theater feels right: first-person and follow cameras are smooth at any refresh rate, vehicles no longer flip 90 degrees for a frame, riders, held weapons, the knife on the hip and melee swings look right, and spoken lines are finally audible. Test mode's first-person arms match your colours and keep their size at wide fields of view. HMS can now be built from source on Windows with one command, and there is a new diagnostic panel for finding why objects look washed out.</strong></p>
 <p class="note"><strong>Test mode and Theater remain labelled EXPERIMENTAL.</strong> See Known limitations at the end: the Windows build script and the Windows live-film fix have not been run on a real Windows machine, and Theater sound is only partly hooked up.</p>
 
@@ -356,7 +422,7 @@
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.8.0 source (2026-11-03). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.0 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

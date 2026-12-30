@@ -60,12 +60,14 @@ pub struct H3ObjMeta {
     pub mp_flags: u8,
     /// The record's 10-bit game-engine mask (which gametype engines the object appears in; 0x3FF = all).
     pub game_engine_flags: u16,
+    /// The map object this one is attached to. #h3-link
+    pub link: Option<super::link::H3Link>,
 }
 
 impl H3ObjMeta {
     pub fn from_record(o: &H3VariantObject, name: &str) -> Self {
         H3ObjMeta { name: name.to_string(), quota: o.quota, team: o.team, object_type: o.object_type, spawn_time: o.spawn_time,
-            boundary_shape: o.boundary_shape, boundary_q: o.boundary_q, slot: o.slot, shared_storage: o.shared_storage, mp_flags: o.mp_flags, game_engine_flags: o.game_engine_flags }
+            boundary_shape: o.boundary_shape, boundary_q: o.boundary_q, slot: o.slot, shared_storage: o.shared_storage, mp_flags: o.mp_flags, game_engine_flags: o.game_engine_flags, link: None }
     }
 }
 
@@ -104,7 +106,7 @@ pub fn new_placement_meta(it: &H3PaletteItem) -> H3ObjMeta {
         name: it.name.clone(), quota: -1, team: super::palette::TEAM_NEUTRAL, object_type: mp.object_type,
         spawn_time: mp.spawn_time.clamp(0, 255) as u8, boundary_shape: mp.boundary_shape,
         boundary_q: super::mvar::quantize_boundary(mp.boundary),
-        slot: NEW_SLOT, shared_storage: 0, mp_flags: super::palette::PLACED_MP_FLAGS, game_engine_flags: super::palette::ALL_ENGINES,
+        slot: NEW_SLOT, shared_storage: 0, mp_flags: super::palette::PLACED_MP_FLAGS, game_engine_flags: super::palette::ALL_ENGINES, link: None,
     }
 }
 
@@ -149,10 +151,15 @@ pub const MP_UNIQUE: u8 = 0x01;
 /// Bit 1: the Forge menu's `on_map_at_start`, STORED INVERTED (set = NOT placed at the start of the match),
 /// the same `not initially placed` the Reach tag enum names as flag 1. Live flag 0x80. Set on 805 shipped objects.
 pub const MP_NOT_AT_START: u8 = 0x02;
-/// The four bits halo3.dll reads from the byte (bits 0-1 and the symmetry pair). Bits 4-7 are stored by the
-/// encoder but never read by the engine's apply / setup paths (0x40 on 25 shipped objects, 0x80 on 3 051): the
-/// editor leaves them exactly as found.
-pub const MP_EDIT_MASK: u8 = 0x0F;
+/// Bits 6-7: Forge physics. PROVEN: `apply_multiplayer_properties` passes the byte to sub_180116F18, which
+/// answers 3 for either bit on an object nobody is holding (0 for neither), and sub_1801173D4 turns 3 into live
+/// object flag 0x40 and rebuilds the body: the object is held where it was placed. The two differ only while a
+/// player holds the object in Forge (1 for 0x40, 2 for 0x80). INFERRED from that: 0x40 = fixed, 0x80 = phased.
+pub const MP_PHYSICS_MASK: u8 = 0xC0;
+pub const MP_FIXED: u8 = 0x40;
+pub const MP_PHASED: u8 = 0x80;
+/// The bits halo3.dll reads from the byte (0-1, the symmetry pair, physics). Bits 4-5 are left as found.
+pub const MP_EDIT_MASK: u8 = 0xCF;
 
 /// A scenario-owned slot the editor holds (scenario.rs): the base map's own object. Its editor
 /// object is live while it exists; one that is no longer live was DELETED, and the save writes its
@@ -167,7 +174,13 @@ pub struct ScnEntry {
     pub rest: ([f32; 3], [f32; 3], [f32; 3]),
     /// The placed record an edit turns it into (`ScenarioSlot::promoted`).
     pub promote: H3VariantObject,
+    /// Set for an object that can only be removed (scenario.rs `FixedSlot`). #h3-fixed
+    pub fixed: Option<Fixed>,
 }
+
+/// What a removal of a `FixedSlot` writes: its slot when it has one, else its class in the slot table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fixed { pub object_type: u8, pub index: usize, pub count: usize, pub slot: Option<usize>, pub scale: f32 }
 
 /// The loaded variant as editor state.
 #[derive(Default)]
@@ -184,6 +197,33 @@ pub struct H3EditorSet {
     pub scn: Vec<ScnEntry>,
     pub unresolved: usize,
     pub marker_only: usize,
+    /// The map objects a variant object can be attached to (link.rs). #h3-link
+    pub anchors: Vec<super::link::Anchor>,
+}
+
+/// Find each attached record's parent and stand the object where the link puts it. A record that
+/// carries its own placement stores it relative to the parent; an untouched map object stands at its
+/// scenario pose and only gets the link described. A parent this variant deleted is not found, as in
+/// the game: the object keeps the raw pose and the record rides through as read.
+fn resolve_links(set: &mut H3EditorSet) {
+    use super::link::{native_id, H3Link, Pose, SLOT_HELD, SLOT_RELATIVE};
+    // a parent can be attached itself, so its place is settled before its children's (three deep)
+    for _ in 0..3 {
+        let standing: HashMap<u32, Pose> = set.objects.iter().map(|o| (o.datum, Pose::of(o))).collect();
+        for o in set.objects.iter_mut() {
+            let Some(r) = set.src.get(&o.datum).filter(|r| r.flags & SLOT_RELATIVE != 0) else { continue };
+            let Some((id, xbox)) = r.parent.and_then(native_id) else { continue };
+            let Some(a) = set.anchors.iter().find(|a| a.id == id) else { continue };
+            let Some(at) = a.datum.map_or(Some(a.rest), |d| standing.get(&d).copied()) else { continue };
+            let rel = if r.placed {
+                let rel = Pose::from_arrays((r.pos, r.fwd, r.up));
+                let w = a.world(&at, &rel);
+                (o.pos, o.fwd, o.up) = (w.pos.to_array(), w.fwd.to_array(), w.up.to_array());
+                rel
+            } else { a.relative(&at, &Pose::of(o)) };
+            if let Some(m) = set.meta.get_mut(&o.datum) { m.link = Some(H3Link { id, xbox, held: r.flags & SLOT_HELD != 0, rel, at, edited: false }); }
+        }
+    }
 }
 
 /// The variant's records -> editor objects (see the module doc). When the variant's scenario
@@ -194,6 +234,7 @@ pub fn variant_to_editor(c: &H3Cache, items: &[H3PaletteItem], v: &H3Variant) ->
     let mut set = H3EditorSet::default();
     let layout = scenario_layout(c);
     let editable = is_editable(v, &layout);
+    set.anchors = super::link::anchors(c, &layout);
     for (i, o) in v.objects.iter().enumerate() {
         if editable {
             match layout.get(o.slot).filter(|s| s.managed && s.palette_tag.is_some()) {
@@ -203,7 +244,7 @@ pub fn variant_to_editor(c: &H3Cache, items: &[H3PaletteItem], v: &H3Variant) ->
                     let rest = s.pose();
                     let promote = s.promoted(c, &super::scenario::pristine(o), v.bounds);
                     let dead = o.flags & SLOT_DELETED != 0;
-                    set.scn.push(ScnEntry { datum, rec: o.clone(), rest, promote: promote.clone() });
+                    set.scn.push(ScnEntry { datum, rec: o.clone(), rest, promote: promote.clone(), fixed: None });
                     if dead { continue; }
                     let mode = model_of(c, tag);
                     if mode.is_none() { set.marker_only += 1; }
@@ -226,6 +267,7 @@ pub fn variant_to_editor(c: &H3Cache, items: &[H3PaletteItem], v: &H3Variant) ->
                     set.src.insert(datum, o.clone());
                     continue;
                 }
+                None if layout.fixed.iter().any(|f| f.slot == Some(o.slot)) => continue, // below
                 None if o.slot < v.num_scenario_objects as usize => { set.kept.push(o.clone()); continue; }
                 None => {}
             }
@@ -246,6 +288,30 @@ pub fn variant_to_editor(c: &H3Cache, items: &[H3PaletteItem], v: &H3Variant) ->
         set.meta.insert(datum, H3ObjMeta::from_record(o, &name));
         set.src.insert(datum, o.clone());
     }
+    for f in layout.fixed.iter().filter(|_| editable) {
+        let found = match f.slot {
+            Some(s) => v.objects.iter().find(|o| o.slot == s),
+            None => v.extras.iter().find(|e| e.object_type == f.object_type).and_then(|e| e.records.iter().find(|o| o.slot == f.index)),
+        };
+        let rec = found.cloned().unwrap_or_else(|| super::scenario::blank_record(f.slot.unwrap_or(usize::MAX)));
+        let dead = rec.flags & SLOT_DELETED != 0;
+        let (pos, fwd, up) = f.pose();
+        set.scn.push(ScnEntry { datum: f.datum, promote: rec.clone(), rec, rest: (pos, fwd, up), fixed: Some(Fixed { object_type: f.object_type, index: f.index, count: f.count, slot: f.slot, scale: f.scale }) });
+        if dead { continue; }
+        let mode = model_of(c, f.tag);
+        if mode.is_none() { set.marker_only += 1; }
+        set.objects.push(ObjectInfo {
+            datum: f.datum, type_sig: 0, sig0: 0, sig1: 0, pos, health: 1.0, shield: 1.0,
+            mode_tag: mode.map(h3_tag).unwrap_or(H3_MARKER_TAG), fwd, up, attached: [0; 8],
+            primary_tag: h3_tag(f.tag), variant_name_sid: 0,
+        });
+        let mut shown = super::scenario::blank_record(f.slot.unwrap_or(usize::MAX));
+        shown.team = super::palette::TEAM_NEUTRAL;
+        set.colors.insert(f.datum, (shown.team, 0xFF));
+        set.src.insert(f.datum, shown.clone());
+        set.meta.insert(f.datum, H3ObjMeta::from_record(&shown, c.tag_name(f.tag).rsplit('\\').next().unwrap_or("")));
+    }
+    resolve_links(&mut set);
     set
 }
 
@@ -254,6 +320,9 @@ pub fn variant_to_editor(c: &H3Cache, items: &[H3PaletteItem], v: &H3Variant) ->
 pub struct H3SaveReport {
     /// Live objects with no source record and no palette row (never written).
     pub unsaveable: usize,
+    /// Machines, controls and effects of the map that could not be removed: no room in the slot table,
+    /// or a crate of the map is attached to something (the game would look its link up in the wrong slot).
+    pub not_removed: usize,
     /// Objects past the 640-slot cap (never written).
     pub over_slot_cap: usize,
     /// Objects outside the variant bounds (written clamped: the quantiser clamps).
@@ -263,6 +332,8 @@ pub struct H3SaveReport {
     /// Quotas holding more objects than their `maximum_allowed` (quota index, count, allowed).
     /// 328 of the 333 shipped variants respect it, so it is a real Forge rule.
     pub over_quota: Vec<(usize, u32, u8)>,
+    /// Quotas whose `maximum_allowed` this save raised to fit what was placed.
+    pub limits_raised: usize,
     /// (spent, maximum) when the written objects cost more than the variant's budget (0 of the
     /// 333 shipped variants do; a maximum of 0 means no budget and is never reported).
     pub over_budget: Option<(f32, f32)>,
@@ -282,20 +353,23 @@ pub struct H3LiveMeta {
     pub palette_item: Option<usize>,
     /// The editor's `shared_storage` byte; None leaves the record's (a type with no editable role).
     pub shared_storage: Option<u8>,
-    /// The editor's multiplayer-flag bits (`MP_EDIT_MASK`: unique, not-at-start, symmetry pair); None leaves
-    /// the record's flags alone. Only those four bits are ever taken, so the rest of the byte rides through
+    /// The editor's multiplayer-flag bits (`MP_EDIT_MASK`: unique, not-at-start, symmetry pair, physics); None leaves
+    /// the record's flags alone. Only those bits are ever taken, so the rest of the byte rides through
     /// a save as read.
     pub mp_bits: Option<u8>,
     /// The editor's game-engine mask; None leaves the record's alone.
     pub engine: Option<u16>,
+    /// The editor's link (Some(None) = not attached); None leaves the record's flags, parent and
+    /// pose rule alone. #h3-link
+    pub link: Option<Option<super::link::H3Link>>,
 }
 
-/// What Forge refuses a placement for, in the order the engine checks (halo3.dll sub_1800BBBD0: a
-/// free slot at or past the scenario block, the quota's `maximum_allowed`; the Forge menu: the
-/// budget). `forge_used` counts the Forge objects in the variant, `same_row` the live objects of
-/// the palette row (base-map ones included: the engine counts by quota), `spent` / `max_budget`
-/// the budget meter. None = the placement is allowed. The message names the limit and its numbers.
-pub fn placement_refusal(it: &H3PaletteItem, nso: usize, forge_used: usize, same_row: usize, spent: f32, max_budget: f32) -> Option<String> {
+/// Why a placement cannot be saved: no free slot at or past the scenario block (halo3.dll
+/// sub_1800BBBD0), or 255 of the item, the most its quota can allow. Forge's own per-item maximum and
+/// budget are not held to: the save raises the first and a match never reads the second. `forge_used`
+/// counts the Forge objects in the variant, `same_row` the live objects of the palette row (base-map
+/// ones included: the engine counts by quota). None = the placement is allowed.
+pub fn placement_refusal(it: &H3PaletteItem, nso: usize, forge_used: usize, same_row: usize) -> Option<String> {
     let cap = H3_SLOTS.saturating_sub(nso);
     if forge_used >= cap {
         return Some(if nso == 0 {
@@ -304,11 +378,8 @@ pub fn placement_refusal(it: &H3PaletteItem, nso: usize, forge_used: usize, same
             format!("Object limit: a Halo 3 map variant holds {H3_SLOTS} object slots and this map's own {nso} objects keep the first {nso} of them (deleting one does not free its slot), leaving {cap} for Forge objects; all {cap} are in use.")
         });
     }
-    if it.max_allowed > 0 && same_row >= it.max_allowed as usize {
-        return Some(format!("'{}': Forge allows at most {} of these on this map and {} are placed.", it.name, it.max_allowed, same_row));
-    }
-    if max_budget > 0.0 && it.price > 0.0 && spent + it.price > max_budget {
-        return Some(format!("Over budget: '{}' costs {:.0} and only {:.0} of the {:.0} budget is left.", it.name, it.price, (max_budget - spent).max(0.0), max_budget));
+    if same_row >= 255 {
+        return Some(format!("'{}': {} are placed, and the file cannot allow more than 255 of one kind.", it.name, same_row));
     }
     None
 }
@@ -328,12 +399,35 @@ fn apply_live_meta(rec: &mut H3VariantObject, m: &H3LiveMeta) {
     }
 }
 
+/// Write the editor's link into the record's flags and parent identifier. True when the record's pose
+/// has to be written in the link's terms (it was attached, detached, moved, or `force`d because the
+/// record had no placement of its own yet). An untouched link leaves the record as read. #h3-link
+fn apply_link(rec: &mut H3VariantObject, m: Option<&H3LiveMeta>, force: bool) -> bool {
+    use super::link::{SLOT_HELD, SLOT_RELATIVE};
+    match m.and_then(|m| m.link) {
+        Some(Some(l)) if l.edited || force || rec.flags & SLOT_RELATIVE == 0 => {
+            rec.flags = (rec.flags & !(SLOT_RELATIVE | SLOT_HELD)) | l.flags();
+            rec.parent = Some(l.id);
+            true
+        }
+        // detached. A record whose parent this map does not have was never linked in the editor
+        // (its meta says so by `link: None` in H3LiveMeta) and is not touched here
+        Some(None) if rec.flags & (SLOT_RELATIVE | SLOT_HELD) != 0 => {
+            rec.flags &= !(SLOT_RELATIVE | SLOT_HELD);
+            rec.parent = None;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Does this record count toward its quota's `placed_on_map`? Every present slot does, except a
 /// base-map object that was deleted (sub_1800BA3F0 skips scenario slots with `flags & 0x60`).
 pub fn counts_toward_quota(r: &H3VariantObject) -> bool { r.flags & SLOT_SCENARIO == 0 || r.flags & SLOT_DEAD_MASK == 0 }
 
 /// Build the record list a save writes (see the module doc). `v` is the SOURCE variant (its
 /// quota table may grow: the returned variant carries the table to write).
+#[cfg(test)]
 pub fn build_h3_save_list(
     v: &H3Variant,
     items: &[H3PaletteItem],
@@ -345,10 +439,53 @@ pub fn build_h3_save_list(
     meta: &HashMap<u32, H3LiveMeta>,
     fresh: bool,
 ) -> (H3Variant, Vec<H3VariantObject>, H3SaveReport) {
+    build_h3_save_list_with(v, items, src, live, extra, kept, scn, meta, fresh, &Default::default())
+}
+
+/// After a save: the source record of every editor object, and the records nothing in the editor
+/// stands for (they ride through later saves untouched). `slots` is where the save put each object.
+/// Going by position instead lost every attached object (its record holds an offset, not a place) and
+/// every clamped one: they turned into `kept` records that no delete could reach. Records of objects
+/// not in this save stay in `old`, so undoing a delete still has something to save. #h3-ghosts
+pub fn records_after_save(v: &H3Variant, scn_slots: &std::collections::HashSet<usize>, slots: &HashMap<u32, usize>, old: &HashMap<u32, H3VariantObject>) -> (HashMap<u32, H3VariantObject>, Vec<H3VariantObject>) {
+    let mut by_slot: HashMap<usize, &H3VariantObject> = v.objects.iter().map(|o| (o.slot, o)).collect();
+    let mut src = old.clone();
+    for (d, slot) in slots {
+        if let Some(r) = by_slot.remove(slot) { src.insert(*d, r.clone()); }
+    }
+    let mut kept: Vec<H3VariantObject> = by_slot.into_values().filter(|o| !scn_slots.contains(&o.slot)).cloned().collect();
+    kept.sort_by_key(|o| o.slot);
+    (src, kept)
+}
+
+/// The same with the user's run-time limits per palette item.
+#[cfg(test)]
+pub fn build_h3_save_list_with(
+    v: &H3Variant, items: &[H3PaletteItem], src: &HashMap<u32, H3VariantObject>, live: &[ObjectInfo], extra: &[ObjectInfo], kept: &[H3VariantObject],
+    scn: &[ScnEntry], meta: &HashMap<u32, H3LiveMeta>, fresh: bool, limits: &super::limits::LimitMap,
+) -> (H3Variant, Vec<H3VariantObject>, H3SaveReport) {
+    let (v, list, report, _) = build_h3_save(v, items, src, live, extra, kept, scn, meta, fresh, limits);
+    (v, list, report)
+}
+
+/// `build_h3_save_list` with the run-time limits, and the slot each editor object was given.
+pub fn build_h3_save(
+    v: &H3Variant,
+    items: &[H3PaletteItem],
+    src: &HashMap<u32, H3VariantObject>,
+    live: &[ObjectInfo],
+    extra: &[ObjectInfo],
+    kept: &[H3VariantObject],
+    scn: &[ScnEntry],
+    meta: &HashMap<u32, H3LiveMeta>,
+    fresh: bool,
+    limits: &super::limits::LimitMap,
+) -> (H3Variant, Vec<H3VariantObject>, H3SaveReport, HashMap<u32, usize>) {
     let mut out_v = v.clone();
     let mut report = H3SaveReport::default();
     let bounds = v.bounds;
     let mut list: Vec<H3VariantObject> = Vec::new();
+    let mut owners: Vec<u32> = Vec::new(); // the editor object behind each `list` entry
     let mut used: Vec<bool> = vec![false; H3_SLOTS];
     for k in kept { if k.slot < H3_SLOTS { used[k.slot] = true; } }
     for e in scn { if e.rec.slot < H3_SLOTS { used[e.rec.slot] = true; } }
@@ -360,18 +497,29 @@ pub fn build_h3_save_list(
         // moved or edited it, and then as a record that carries its own placement
         if let Some(e) = scn_by.get(&o.datum) {
             live_scn.insert(o.datum);
+            if let Some(f) = e.fixed {
+                // nothing to write, unless the file has a (meaningless) record for it
+                if let Some(r) = v.objects.iter().find(|r| Some(r.slot) == f.slot && r.flags & SLOT_DELETED == 0) { list.push(r.clone()); owners.push(o.datum); }
+                continue;
+            }
             let (rpos, rfwd, rup) = if e.rec.placed { (e.rec.pos, e.rec.fwd, e.rec.up) } else { e.rest };
             let mut rec = if e.rec.placed { e.rec.clone() } else { e.promote.clone() };
             let (pos, fwd, up) = (o.pos, Vec3::from(o.fwd), Vec3::from(o.up));
             let moved = (0..3).any(|k| (rpos[k] - pos[k]).abs() > 1e-6) || (Vec3::from(rfwd) - fwd).length() > 1e-6 || (Vec3::from(rup) - up).length() > 1e-6;
-            if moved {
+            let link = m.and_then(|m| m.link).flatten();
+            let relink = apply_link(&mut rec, m, moved && !e.rec.placed);
+            // an attached record stores the pose relative to its parent
+            let write = match &link { Some(l) => relink.then_some((l.rel.pos.to_array(), l.rel.fwd, l.rel.up)), None => (moved || relink).then_some((pos, fwd, up)) };
+            if let Some((pos, fwd, up)) = write {
                 if (0..3).any(|k| pos[k] < bounds[2 * k] || pos[k] > bounds[2 * k + 1]) { report.out_of_bounds.push(o.datum); }
                 rec.set_pose(pos, fwd, up, bounds);
             }
             if let Some(m) = m { apply_live_meta(&mut rec, m); }
-            let out = if !e.rec.placed && !moved && rec == e.promote { e.rec.clone() } else { rec };
+            let mut out = if !e.rec.placed && !moved && !relink && rec == e.promote { e.rec.clone() } else { rec };
+            out.flags &= !SLOT_DELETED; // it is live: its delete was undone after a save
             if out != e.rec { report.scenario_moved += 1; }
             list.push(out);
+            owners.push(o.datum);
             continue;
         }
         let mut rec = match src.get(&o.datum) {
@@ -394,13 +542,17 @@ pub fn build_h3_save_list(
         // the pose: re-quantised only when the editor moved / turned it
         let (pos, fwd, up) = (o.pos, Vec3::from(o.fwd), Vec3::from(o.up));
         let moved = (0..3).any(|k| (rec.pos[k] - pos[k]).abs() > 1e-6) || (Vec3::from(rec.fwd) - fwd).length() > 1e-6 || (Vec3::from(rec.up) - up).length() > 1e-6;
-        if moved {
+        let link = m.and_then(|m| m.link).flatten();
+        let relink = apply_link(&mut rec, m, false);
+        let write = match &link { Some(l) => relink.then_some((l.rel.pos.to_array(), l.rel.fwd, l.rel.up)), None => moved.then_some((pos, fwd, up)) };
+        if let Some((pos, fwd, up)) = write {
             if (0..3).any(|k| pos[k] < bounds[2 * k] || pos[k] > bounds[2 * k + 1]) { report.out_of_bounds.push(o.datum); }
             rec.set_pose(pos, fwd, up, bounds);
         }
         if let Some(m) = m { apply_live_meta(&mut rec, m); }
         if rec.slot < H3_SLOTS && !used[rec.slot] { used[rec.slot] = true; } else { rec.slot = NEW_SLOT; }
         list.push(rec);
+        owners.push(o.datum);
     }
     // slots for the new records: the first free ones past the scenario-owned block
     let first = v.num_scenario_objects as usize;
@@ -411,10 +563,22 @@ pub fn build_h3_save_list(
         rec.slot = next;
         used[next] = true;
     }
+    let slots: HashMap<u32, usize> = owners.into_iter().zip(list.iter().map(|r| r.slot)).filter(|(_, s)| *s != NEW_SLOT).collect();
     list.retain(|r| r.slot != NEW_SLOT);
     // a base-map object the editor no longer has was deleted: its record stays, flagged
     // (sub_1800BADF0 sets 0x20 on a scenario-origin datum and leaves the rest as it was)
+    let mut extras: Vec<super::mvar::H3ExtraClass> = if scn.is_empty() && !fresh { v.extras.clone() } else { Vec::new() };
     for e in scn.iter().filter(|e| !live_scn.contains(&e.datum)) {
+        if let Some(f) = e.fixed.filter(|f| f.slot.is_none()) {
+            let k = extras.iter().position(|x| x.object_type == f.object_type).unwrap_or_else(|| {
+                extras.push(super::mvar::H3ExtraClass { object_type: f.object_type, count: f.count as u16, records: Vec::new() });
+                extras.len() - 1
+            });
+            let mut r = super::scenario::blank_record(f.index);
+            r.flags |= SLOT_DELETED;
+            extras[k].records.push(r);
+            continue;
+        }
         let mut r = e.rec.clone();
         r.flags |= SLOT_DELETED;
         report.scenario_deleted += 1;
@@ -422,19 +586,47 @@ pub fn build_h3_save_list(
     }
     list.extend(kept.iter().cloned());
     list.sort_by_key(|r| r.slot);
+    // each listed class takes a slot per placement of it, off the end of the table
+    let mut end = list.last().map_or(0, |r| r.slot + 1).max(v.num_variant_objects as usize);
+    let crates = v.type_start[10].max(0) as usize..first;
+    let linked_crate = list.iter().any(|r| crates.contains(&r.slot) && r.flags & super::link::SLOT_RELATIVE != 0);
+    extras.sort_by_key(|x| (x.count, x.object_type));
+    let mut taken: Vec<super::mvar::H3ExtraClass> = Vec::new();
+    extras.retain(|x| {
+        taken.push(super::mvar::H3ExtraClass { records: Vec::new(), ..x.clone() });
+        let fits = scn.is_empty() || end + x.count as usize <= H3_SLOTS && !(linked_crate && x.object_type < 10)
+            && super::mvar::extras_storable(&v.type_start, first, &taken);
+        if !fits { taken.pop(); }
+        if fits { end += x.count as usize; report.scenario_deleted += x.records.len(); } else { report.not_removed += x.records.len(); }
+        fits
+    });
+    extras.sort_by_key(|x| x.object_type);
+    for x in extras.iter_mut() { x.records.sort_by_key(|r| r.slot); }
+    out_v.extras = extras;
     // the quota counts and the budget follow what this save changed (mvar.rs `account_for_save`)
     super::mvar::account_for_save(&mut out_v, &v.objects, &list, fresh);
     let mut per_quota: HashMap<i32, u32> = HashMap::new();
     for r in list.iter().filter(|r| r.quota >= 0 && counts_toward_quota(r)) { *per_quota.entry(r.quota).or_default() += 1; }
-    for (i, q) in out_v.quotas.iter().enumerate() {
+    // the run-time minimum / maximum follow the count, or what the user set (limits.rs)
+    for (i, q) in out_v.quotas.iter_mut().enumerate() {
         let n = *per_quota.get(&(i as i32)).unwrap_or(&0);
+        let before = v.objects.iter().filter(|r| r.quota == i as i32 && counts_toward_quota(r)).count() as u32;
+        super::limits::settle(q, v.quotas.get(i), before, n, limits.get(&q.definition).filter(|_| n > 0), fresh);
+    }
+    // The match creates objects only while fewer than `maximum_allowed` of their quota exist (halo3.dll
+    // c_map_variant::create_object), so a save that adds past it raises it: else the extra objects are
+    // in the file and silently missing in game. A quota this save adds nothing to is left as it was.
+    for (i, q) in out_v.quotas.iter_mut().enumerate() {
+        let n = *per_quota.get(&(i as i32)).unwrap_or(&0);
+        let before = v.objects.iter().filter(|r| r.quota == i as i32 && counts_toward_quota(r)).count() as u32;
+        if q.maximum_allowed > 0 && n > q.maximum_allowed as u32 && n > before { q.maximum_allowed = n.min(255) as u8; report.limits_raised += 1; }
         if q.maximum_allowed > 0 && n > q.maximum_allowed as u32 { report.over_quota.push((i, n, q.maximum_allowed)); }
     }
     // judged on what is being WRITTEN, not on the stored figure: Guardian stores 168 against 32 of
     // placed prices, and a stale high base must not raise a false "over budget"
     let cost = forge_cost(&out_v.quotas, &list);
     if out_v.maximum_budget > 0.0 && cost > out_v.maximum_budget { report.over_budget = Some((cost, out_v.maximum_budget)); }
-    (out_v, list, report)
+    (out_v, list, report, slots)
 }
 
 #[cfg(test)]
@@ -456,9 +648,10 @@ mod tests {
         let set = variant_to_editor(&c, &items, &v);
         assert_eq!(set.unresolved, 0);
         let deleted = set.scn.iter().filter(|e| e.rec.flags & SLOT_DELETED != 0).count();
-        assert_eq!(set.objects.len() + set.kept.len() + deleted, v.objects.len());
+        let fixed = set.scn.iter().filter(|e| e.fixed.is_some()).count();
+        assert_eq!(set.objects.len() + set.kept.len() + deleted, v.objects.len() + fixed);
         assert!(set.objects.len() > 30);
-        let meta: HashMap<u32, H3LiveMeta> = set.meta.iter().map(|(&d, m)| (d, H3LiveMeta { team: m.team, spawn_time: m.spawn_time, boundary_shape: m.boundary_shape, boundary_q: m.boundary_q, palette_item: None, shared_storage: None, mp_bits: None, engine: None })).collect();
+        let meta: HashMap<u32, H3LiveMeta> = set.meta.iter().map(|(&d, m)| (d, H3LiveMeta { team: m.team, spawn_time: m.spawn_time, boundary_shape: m.boundary_shape, boundary_q: m.boundary_q, palette_item: None, shared_storage: None, mp_bits: None, engine: None, link: None })).collect();
         let (v2, list, report) = build_h3_save_list(&v, &items, &set.src, &set.objects, &[], &set.kept, &set.scn, &meta, false);
         assert_eq!(report, H3SaveReport { scenario_deleted: deleted, ..Default::default() });
         assert_eq!(list, v.objects, "no-edit save list is the file's record list");
@@ -481,7 +674,7 @@ mod tests {
         let w = items.iter().position(|it| it.category == "Weapons").unwrap();
         let extra = [ObjectInfo { datum: 0xF000_0001, type_sig: 0, sig0: 0, sig1: 0, pos: [1.0, -10.0, 17.0], health: 1.0, shield: 1.0, mode_tag: 0, fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: h3_tag(items[w].tag), variant_name_sid: 0 }];
         let mut meta2 = meta.clone();
-        meta2.insert(0xF000_0001, H3LiveMeta { team: 8, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(w), shared_storage: None, mp_bits: None, engine: None });
+        meta2.insert(0xF000_0001, H3LiveMeta { team: 8, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(w), shared_storage: None, mp_bits: None, engine: None, link: None });
         let (v3, list3, report3) = build_h3_save_list(&v, &items, &set.src, &set.objects, &extra, &set.kept, &set.scn, &meta2, false);
         assert_eq!(list3.len(), v.objects.len() + 1);
         let added = list3.iter().find(|r| r.flags == super::super::palette::PLACED_FLAGS && !v.objects.iter().any(|o| o.slot == r.slot)).unwrap();
@@ -512,7 +705,7 @@ mod tests {
             let datum = 0xD800_0000 + k as u32;
             live.push(ObjectInfo { datum, type_sig: 0, sig0: 0, sig1: 0, pos: spots[k * spots.len() / rows.len()], health: 1.0, shield: 1.0, mode_tag: 0,
                 fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: h3_tag(items[row].tag), variant_name_sid: 0 });
-            meta.insert(datum, H3LiveMeta { team: super::super::palette::TEAM_NEUTRAL, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(row), shared_storage: None, mp_bits: None, engine: None });
+            meta.insert(datum, H3LiveMeta { team: super::super::palette::TEAM_NEUTRAL, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(row), shared_storage: None, mp_bits: None, engine: None, link: None });
         }
         let (v2, list, report) = build_h3_save_list(&v, &items, &HashMap::new(), &live, &[], &v.objects, &[], &meta, false);
         assert_eq!((report.unsaveable, report.over_slot_cap), (0, 0));
@@ -531,6 +724,54 @@ mod tests {
             std::fs::write(&p, &bytes).unwrap();
             for (o, &row) in live.iter().zip(&rows) { eprintln!("PLACED {:<46} {:#x} at {:.1?}", items[row].name, items[row].definition, o.pos); }
         }
+    }
+
+    /// Writes the Orbital trial variant (HMS_H3_TRIAL_OUT=<new file>): effects and sounds from beyond
+    /// the Forge palettes, crates held in the air by the physics bits beside one that falls, and a
+    /// rifle with the largest clip count the record stores. Reads it back before writing.
+    #[test]
+    #[ignore]
+    fn write_orbital_trial_variant() {
+        use super::super::palette::{palette, CATEGORY_EFFECTS, CATEGORY_SOUNDS};
+        let out = std::path::PathBuf::from(std::env::var("HMS_H3_TRIAL_OUT").expect("HMS_H3_TRIAL_OUT"));
+        assert!(!out.exists(), "refusing to overwrite {}", out.display());
+        let c = H3Cache::open(&maps_dir().unwrap().join("spacecamp.map")).unwrap();
+        let f = shipped_variants().into_iter().find(|p| p.file_name().map_or(false, |n| n == "default_orbital_012.mvar")).unwrap();
+        let v = parse_h3_variant(&f).unwrap();
+        let items = palette(&c);
+        let row = |n: &str| items.iter().position(|i| i.name == n && i.block < 7);
+        let crate_row = ["crate_packing", "crate_space", "pallet_large", "fusion_coil"].iter().find_map(|n| row(n)).expect("a crate");
+        let mut want: Vec<(usize, f32, u8, u8, String)> = items.iter().filter(|i| i.block == CATEGORY_EFFECTS).map(|i| (i.index, 0.6, 0x0C, 0, i.name.clone())).collect();
+        want.extend(items.iter().filter(|i| i.block == CATEGORY_SOUNDS).take(2).map(|i| (i.index, 0.6, 0x0C, 0, i.name.clone())));
+        for (bits, n) in [(0u8, "NORMAL (should fall)"), (MP_FIXED, "FIXED (should float)"), (MP_PHASED, "PHASED (should float)")] { want.push((crate_row, 1.5, 0x0C | bits, 0, format!("{} {n}", items[crate_row].name))); }
+        want.push((row("battle_rifle").unwrap(), 0.5, 0x0C, 255, "battle_rifle 255 spare clips".into()));
+        // one player spawn and the nearest spots of the variant's own objects on the same floor
+        let home = v.placed().find(|o| o.object_type == 12).unwrap().pos;
+        let mut spots: Vec<[f32; 3]> = v.placed().map(|o| o.pos).filter(|p| (p[2] - home[2]).abs() < 4.0).collect();
+        let d2 = |a: &[f32; 3], b: &[f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+        spots.sort_by(|a, b| d2(a, &home).total_cmp(&d2(b, &home)));
+        let mut use_: Vec<[f32; 3]> = Vec::new();
+        for p in spots { if use_.len() < want.len() && use_.iter().all(|q| d2(q, &p) > 1.0) { use_.push(p); } }
+        assert_eq!(use_.len(), want.len(), "not enough open spots");
+        let (mut live, mut meta) = (Vec::new(), HashMap::new());
+        for (k, (r, z, bits, clips, _)) in want.iter().enumerate() {
+            let datum = 0xD800_0000 + k as u32;
+            live.push(ObjectInfo { datum, type_sig: 0, sig0: 0, sig1: 0, pos: [use_[k][0], use_[k][1], use_[k][2] + z], health: 1.0, shield: 1.0, mode_tag: 0,
+                fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: h3_tag(items[*r].tag), variant_name_sid: 0 });
+            meta.insert(datum, H3LiveMeta { team: super::super::palette::TEAM_NEUTRAL, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(*r), shared_storage: Some(*clips), mp_bits: Some(*bits), engine: None, link: None });
+        }
+        let (v2, list, report) = build_h3_save_list(&v, &items, &HashMap::new(), &live, &[], &v.objects, &[], &meta, false);
+        assert_eq!((report.unsaveable, report.over_slot_cap), (0, 0));
+        let bytes = super::super::mvar::rebuild_h3_file(&crate::mvar::read_expanded(&f).unwrap(), &v2, &list, None).unwrap();
+        let (body, _, _) = super::super::mvar::blf_h3_mvar_chunk(&bytes).unwrap();
+        let back = super::super::mvar::parse_h3_payload(body).unwrap();
+        for (o, (r, _, bits, clips, name)) in live.iter().zip(&want) {
+            assert!(back.placed().any(|x| (0..3).all(|k| (x.pos[k] - o.pos[k]).abs() < 5e-3) && x.mp_flags == *bits && x.shared_storage == *clips && quota_tag(&c, back.quota_of(x).unwrap()) == Some(items[*r].tag)), "{name} did not come back");
+            eprintln!("TRIAL {name:<34} {:#x} at {:.1?}", items[*r].definition, o.pos);
+        }
+        assert_eq!(back.placed().count(), v.placed().count() + want.len());
+        std::fs::write(&out, &bytes).unwrap();
+        eprintln!("TRIAL spawn {home:.1?}");
     }
 
     /// #h3-place The BLANK CANVAS a bare Halo 3 map now gets: one of the map's shipped variants
@@ -552,7 +793,7 @@ mod tests {
         let live = [ObjectInfo { datum: d, type_sig: 0, sig0: 0, sig1: 0, pos: at, health: 1.0, shield: 1.0, mode_tag: 0,
             fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: h3_tag(items[row].tag), variant_name_sid: 0 }];
         let mut meta: HashMap<u32, H3LiveMeta> = HashMap::new();
-        meta.insert(d, H3LiveMeta { team: super::super::palette::TEAM_NEUTRAL, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(row), shared_storage: None, mp_bits: None, engine: None });
+        meta.insert(d, H3LiveMeta { team: super::super::palette::TEAM_NEUTRAL, spawn_time: 30, boundary_shape: 0, boundary_q: [0; 4], palette_item: Some(row), shared_storage: None, mp_bits: None, engine: None, link: None });
         let (v2, list, report) = build_h3_save_list(&v, &items, &HashMap::new(), &live, &[], &kept, &[], &meta, true);
         assert_eq!(report.unsaveable, 0);
         assert_eq!(report.over_slot_cap, 0);
@@ -692,7 +933,7 @@ mod tests {
                 let rec = &set.src[&d];
                 // a base-map object that stands where the scenario put it has no properties of its own to edit in place (the scenario gates cover its promotion)
                 if !rec.placed { continue; }
-                let flagged = rec.mp_flags & !MP_EDIT_MASK != 0;
+                let flagged = rec.mp_flags & MP_PHYSICS_MASK != 0;
                 let pick = match want_role {
                     StorageRole::SpareClips if !seen_clips => { seen_clips = true; true }
                     StorageRole::TeleporterChannel if !seen_chan => { seen_chan = true; true }
@@ -710,19 +951,19 @@ mod tests {
                         StorageRole::SpawnOrder => om.spawn_seq = 9,
                         StorageRole::None => {}
                     }
-                    om.placement = (om.placement & !MP_EDIT_MASK) | 0x05;
+                    om.placement = (om.placement & !MP_EDIT_MASK) | 0x45;
                 });
                 let (_, list, _) = build_h3_save_list(v, items, &set.src, &set.objects, &[], &set.kept, &set.scn, &metas, false);
                 let changed: Vec<&H3VariantObject> = list.iter().zip(v.objects.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
                 let new = list.iter().find(|r| r.slot == rec.slot).unwrap();
                 if want_role != StorageRole::None { assert_eq!(new.shared_storage, 9, "{:?} edit did not reach the record", want_role); }
                 else { assert_eq!(new.shared_storage, rec.shared_storage, "a type with no role keeps its byte"); }
-                assert_eq!(new.mp_flags, (rec.mp_flags & !MP_EDIT_MASK) | 0x05, "the flag edit rewrote bits beyond its four");
+                assert_eq!(new.mp_flags, (rec.mp_flags & !MP_EDIT_MASK) | 0x45, "the flag edit rewrote bits it does not own");
                 assert!(changed.len() <= 1 && changed.iter().all(|r| r.slot == rec.slot), "{} records changed for a one-object edit", changed.len());
                 if want_role == StorageRole::None { continue; }
                 let mut want = rec.clone();
                 want.shared_storage = 9;
-                want.mp_flags = (rec.mp_flags & !MP_EDIT_MASK) | 0x05;
+                want.mp_flags = (rec.mp_flags & !MP_EDIT_MASK) | 0x45;
                 assert_eq!(*new, want, "something besides storage / symmetry moved");
             }
         });
@@ -841,8 +1082,9 @@ mod tests {
         let (live, m2) = place(row, allowed as usize + 1, in_bounds);
         let (v2, _, r) = build_h3_save_list(&v, &items, &set.src, &set.objects, &live, &set.kept, &set.scn, &m2, false);
         let qi = v2.quotas.iter().position(|q| q.definition == items[row].definition).unwrap();
-        let hit = r.over_quota.iter().find(|&&(i, _, _)| i == qi).unwrap_or_else(|| panic!("{} placements of a row allowing {allowed} were not reported: {:?}", allowed + 1, r.over_quota));
-        assert!(hit.1 > allowed && hit.2 as u32 == allowed, "{hit:?}");
+        assert!(r.limits_raised == 1 && r.over_quota.is_empty() && v2.quotas[qi].maximum_allowed as u32 > allowed, "{} placements of a row allowing {allowed}: the limit must be raised, or the game drops the extra one ({:?})", allowed + 1, v2.quotas[qi]);
+        let changed = v2.quotas.iter().zip(&v.quotas).filter(|(a, b)| a.maximum_allowed != b.maximum_allowed && b.definition == a.definition && b.maximum_allowed > 0).count();
+        assert!(changed <= 1, "only the crowded quota's limit moves");
         let (live, m2) = place(row, 1, in_bounds);
         let (_, _, r1) = build_h3_save_list(&v, &items, &set.src, &set.objects, &live, &set.kept, &set.scn, &m2, false);
         assert!(!r1.over_quota.iter().any(|&(i, _, _)| i == qi) || v.quotas.get(qi).map_or(false, |q| q.placed_on_map as u32 >= allowed), "one placement must not trip the limit it fits");
@@ -904,5 +1146,22 @@ mod tests {
         assert_eq!(slot_budget(331, 50, &kept), (52, 640 - 331));
         assert_eq!(slot_budget(331, 0, &[]), (0, 309));
         assert_eq!(slot_budget(700, 0, &[]), (0, 0), "a scenario count past the slot count cannot underflow");
+    }
+
+    /// Probe (print-only): how the shipped variants' quota minimum / maximum sit against the count.
+    #[test]
+    #[ignore]
+    fn shipped_quota_limits_probe() {
+        let mut m: std::collections::BTreeMap<String, usize> = Default::default();
+        for p in shipped_variants() {
+            let Ok(v) = parse_h3_variant(&p) else { continue };
+            for (i, q) in v.quotas.iter().enumerate() {
+                let n = v.objects.iter().filter(|o| o.quota == i as i32 && counts_toward_quota(o)).count();
+                let k = |a: usize, b: usize| if a == 0 { "0" } else if a < b { "<n" } else if a == b { "=n" } else { ">n" };
+                *m.entry(format!("stored count {} | min {} | max {} | n {}", if q.placed_on_map as usize == n { "right" } else { "WRONG" }, k(q.minimum as usize, n), k(q.maximum as usize, n), if n == 0 { "0" } else { ">0" })).or_default() += 1;
+            }
+            let _ = &v;
+        }
+        for (k, n) in m { eprintln!("QL {n:>6}  {k}"); }
     }
 }

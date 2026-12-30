@@ -21,7 +21,8 @@
 //!
 //! Per-pixel decode (PS entry 3), per slice pair (s0, s1) with scale C:
 //!   V = C * s0.a * s1.a * (2 * (s0.rgb + s1.rgb) - 2)
-//! Per-vertex decode (VS entry 4): V = 2 * rgb - 1 per dword, NO scale, alpha unused.
+//! Per-vertex decode (VS entry 4, guardian DXBC 0x8B971DC): V = (2 * rgb - 1) * 2^((2 * a - 1) * 31.75)
+//! per dword - alpha is the shared exponent of a normalised rgb.
 //! Shading (both PS entries, `n` = the surface normal):
 //!   lum(c) = 0.212656 r + 0.715158 g + 0.0721856 b
 //!   dir    = normalize(-lum(V3), -lum(V1), +lum(V2))        (dominant light direction)
@@ -153,7 +154,10 @@ impl H3Lightmap {
 
 /// A per-vertex lighting record (5 RGBA8 dwords) -> SH vectors + intensity (VS entry 4 law).
 pub fn pervertex_probe(rec: &[u8]) -> ([[f32; 3]; 4], [f32; 3]) {
-    let dw = |k: usize| [rec[k * 4] as f32 / 127.5 - 1.0, rec[k * 4 + 1] as f32 / 127.5 - 1.0, rec[k * 4 + 2] as f32 / 127.5 - 1.0];
+    let dw = |k: usize| {
+        let s = ((rec[k * 4 + 3] as f32 / 127.5 - 1.0) * 31.75).exp2();
+        [0, 1, 2].map(|c| (rec[k * 4 + c] as f32 / 127.5 - 1.0) * s)
+    };
     ([dw(0), dw(1), dw(2), dw(3)], dw(4))
 }
 
@@ -198,11 +202,81 @@ pub fn pervertex_stream(c: &H3Cache, bsp: &H3Bsp, vb_index: usize, n_verts: usiz
     Ok(bytes)
 }
 
+/// The atlas as the four RGBA16F textures the renderer's Halo 3 lanes sample per pixel (mesh.rs
+/// `h3_lightmap_probe`): SH bands 0..3 in rgb, the dominant-light intensity in the first three
+/// alphas. Decoded once here, so the hardware filters light rather than its encoding.
+pub fn atlas_rgba16f(lm: &H3Lightmap) -> [Vec<u8>; 4] {
+    use rayon::prelude::*;
+    let n = lm.w * lm.h;
+    let pair = |a: &[u8], b: &[u8], k: f32, i: usize| -> [f32; 3] {
+        let (a, b) = (&a[i * 4..i * 4 + 4], &b[i * 4..i * 4 + 4]);
+        let s = k * (a[3] as f32 / 255.0) * (b[3] as f32 / 255.0);
+        let c = |ch: usize| s * (2.0 * (a[ch] as f32 + b[ch] as f32) / 255.0 - 2.0);
+        [c(2), c(1), c(0)] // BGRA
+    };
+    std::array::from_fn(|band| {
+        let mut out = vec![0u8; n * 8];
+        out.par_chunks_mut(8 * lm.w).enumerate().for_each(|(y, row)| {
+            for x in 0..lm.w {
+                let i = y * lm.w + x;
+                let c = pair(&lm.lp[2 * band], &lm.lp[2 * band + 1], lm.consts[band], i);
+                let a = if band < 3 { pair(&lm.intensity[0], &lm.intensity[1], lm.consts[4], i)[band] } else { 0.0 };
+                for (k, v) in [c[0], c[1], c[2], a].into_iter().enumerate() {
+                    row[x * 8 + k * 2..x * 8 + k * 2 + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                }
+            }
+        });
+        out
+    })
+}
+
+/// The directional part of a per-vertex probe for the renderer (mesh.rs `h3_vertex_probe`):
+/// `([dominant direction, intensity / light], linear band / light)` with `light` = `shade(.., n)`,
+/// so that light x (1 + lin (d.n' - d.n) + 0.281 w (sat(d.n') - sat(d.n))) is `shade(.., n')` in
+/// luminance (the hue is the vertex light's own).
+pub fn vertex_lanes(sh: &[[f32; 3]; 4], i: [f32; 3], n: Vec3) -> ([f32; 4], f32) {
+    let d = Vec3::new(-lum(sh[3]), -lum(sh[1]), lum(sh[2]));
+    let l = d.length();
+    let c = lum(shade(sh, i, n));
+    if !(l > 1e-7) || !(c > 1e-6) { return ([0.0; 4], 0.0); }
+    let dir = d / l;
+    let li = lum(i);
+    let lin = 1.02333 * 0.318310 * (l - 0.488603 * li) / c;
+    ([dir.x, dir.y, dir.z, (li / c).clamp(0.0, 20.0)], lin.clamp(-20.0, 20.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::cache::maps_dir;
     use super::super::geometry::{decode_mesh, load_bsp};
+
+    /// A per-vertex record is rgb x 2^exponent: alpha 0 is black whatever the rgb says, and eight
+    /// alpha steps are two stops (31.75 x 8 / 127.5 = 1.99). Reading rgb alone gave rainbow light.
+    #[test]
+    fn pervertex_alpha_is_an_exponent() {
+        let rec = |a: u8| -> Vec<u8> { [240, 217, 194, a].repeat(5) };
+        let at = |a: u8| pervertex_probe(&rec(a)).0[0][0];
+        assert!(at(0).abs() < 1e-8);
+        assert!((at(118) / at(110) - 4.0).abs() < 0.05, "{}", at(118) / at(110));
+        assert!((at(118) - 0.8824 * (-2.366f32).exp2()).abs() < 2e-3, "{}", at(118));
+    }
+
+    /// The packed vertex lanes give back the engine law at ANY normal, not just the vertex's own.
+    #[test]
+    fn vertex_lanes_reproduce_the_probe() {
+        let sh = [[0.5, 0.5, 0.5], [0.1, 0.1, 0.1], [-0.2, -0.2, -0.2], [0.15, 0.15, 0.15]];
+        let i = [0.3; 3];
+        let n = Vec3::new(0.2, -0.4, 0.9).normalize();
+        let c = shade(&sh, i, n)[0];
+        let (t, lin) = vertex_lanes(&sh, i, n);
+        let d = Vec3::new(t[0], t[1], t[2]);
+        for m in [n, Vec3::Z, -d, d, Vec3::X, Vec3::new(-0.5, 0.5, 0.2).normalize()] {
+            let got = c * (1.0 + lin * (d.dot(m) - d.dot(n)) + 0.281 * t[3] * (d.dot(m).max(0.0) - d.dot(n).max(0.0)));
+            let want = shade(&sh, i, m)[0];
+            assert!((got.max(0.0) - want).abs() < 1e-3, "normal {m}: {got} vs {want}");
+        }
+    }
 
     #[test]
     fn guardian_lightmap_decodes() {

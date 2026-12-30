@@ -201,8 +201,8 @@ pub struct H4PlacedObject {
     /// teleporter sender/receiver/2-way, 16 player spawn, 17 respawn zone, 26 safe area, 27
     /// kill area, 28 loadout camera, 31 trait zone, 32/33/34 initial/random/objective ordnance.
     pub object_type: u8,
-    /// 10-bit placement flags: low byte = Reach's placement byte (bits 2/3 asymmetric/symmetric,
-    /// bit 4 not-initially-placed, bit 5 unique spawn, bits 6-7 physics 0 normal/1 fixed/3
+    /// 10-bit placement flags: low byte = Reach's placement byte (bit 0 unique spawn, 1 not
+    /// initially placed, 2/3 symmetric/asymmetric, 4 shortcut, 5 hide unless required, bits 6-7 physics 0 normal/1 fixed/3
     /// phased); bits 8-9 are new in Halo 4: the create path maps bit 8 -> placement data +603
     /// flag 0x10 and bit 9 -> +603 flag 0x20 / object multiplayer flag 0x800 (sub_1800B6260,
     /// sub_1800B6574); no reader of either flag found, so their meaning is unknown.

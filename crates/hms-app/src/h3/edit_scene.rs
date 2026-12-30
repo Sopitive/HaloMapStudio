@@ -71,6 +71,7 @@ pub struct H3ObjectScene {
     dmg_states: std::cell::RefCell<HashMap<(usize, Option<usize>), Vec<u8>>>,
     tex: TexCtx,
     obj_color: [f32; 4],
+    field: super::objlight::H3LightField,
     picks: Vec<PickEntry>,
     soup: crate::decal_projector::TriSoup,
     obj_scales: HashMap<u32, f32>,
@@ -87,7 +88,7 @@ impl H3ObjectScene {
         let tex = collect.tex.unwrap_or_else(|| TexCtx::new(cache.clone(), device, queue));
         let mut models: HashMap<u32, Option<Arc<H3ModelGeom>>> = HashMap::new();
         models.insert(H3_MARKER_TAG, Some(Arc::new(marker_geom())));
-        H3ObjectScene { cache, variant, models, att_models: HashMap::new(), state_models: HashMap::new(), tex, obj_color: collect.obj_color, picks: Vec::new(), soup: collect.soup,
+        H3ObjectScene { cache, variant, models, att_models: HashMap::new(), state_models: HashMap::new(), tex, obj_color: collect.obj_color, field: collect.field, picks: Vec::new(), soup: collect.soup,
             obj_scales: HashMap::new(), casters: HashSet::new(), obj_damage: HashMap::new(), dmg_states: std::cell::RefCell::new(HashMap::new()),
             last_signature: 0, rebuild_pending: false, world_bounds, failed: Vec::new() }
     }
@@ -267,6 +268,9 @@ impl H3ObjectScene {
     }
 }
 
+/// A model smaller than this (world units, longest side) is marked with the holo cube.
+const MIN_VISIBLE_SIZE: f32 = 0.05;
+
 /// The unit holo cube: a `MARKER_HALF` half-extent box standing on the object origin, one part
 /// with no material (drawn on the blend lane).
 fn marker_geom() -> H3ModelGeom {
@@ -358,6 +362,16 @@ impl ObjectScene for H3ObjectScene {
             let g: &H3ModelGeom = sgeom.as_deref().unwrap_or(&geom);
             let (mn, mx) = transform_aabb(g.min, g.max, &m);
             self.picks.push(PickEntry { datum: o.datum, min: mn, max: mx, mode_tag: o.mode_tag, xform: m, att: None });
+            // #h3-glow nothing to see (a man cannon's model is one 3 cm card, its beam is an effect;
+            // an invisible blocker cuts every part): the marker cube stands in, drawn and pickable
+            if o.mode_tag != H3_MARKER_TAG && ((g.max - g.min).max_element() < MIN_VISIBLE_SIZE || !super::scene::has_visible_part(&mut self.tex, g)) {
+                let key = (H3_MARKER_TAG, 0u64);
+                by_mode.entry(key).or_insert_with(|| { order.push(key); Vec::new() }).push(m);
+                if let Some(Some(mk)) = self.models.get(&H3_MARKER_TAG) {
+                    let (mn, mx) = transform_aabb(mk.min, mk.max, &m);
+                    self.picks.push(PickEntry { datum: o.datum, min: mn, max: mx, mode_tag: H3_MARKER_TAG, xform: m, att: None });
+                }
+            }
             // #h3-attach the object's hlmt variant children at their markers, picked under the parent
             if let Some(obje) = obje {
                 for a in super::attach::expand_attachments(&self.cache, obje, pv, m) {
@@ -403,7 +417,7 @@ impl ObjectScene for H3ObjectScene {
                     lanes.blend.push(super::scene::upload_part(mr, device, queue, &verts, &m.indices, mats, None));
                 }
             } else {
-                upload_model_parts(&mut self.tex, mr, &geom, mats, color, &mut out);
+                upload_model_parts(&mut self.tex, mr, &geom, mats, color, &self.field, &mut out);
             }
         }
         for key in att_order {
@@ -415,7 +429,7 @@ impl ObjectScene for H3ObjectScene {
                 Lane::Blend => lanes.blend.push(gm),
                 Lane::Additive => lanes.holo.push(gm),
             };
-            upload_model_parts(&mut self.tex, mr, &geom, mats, color, &mut out);
+            upload_model_parts(&mut self.tex, mr, &geom, mats, color, &self.field, &mut out);
         }
         Some(lanes)
     }
@@ -567,4 +581,137 @@ impl ObjectScene for H3ObjectScene {
 
     fn spawn_camera_pose(&self) -> Option<(Vec3, f32, f32)> { self.spawn_camera().map(|p| p.tuple()) }
     fn spawn_camera(&self) -> Option<crate::spawn_camera::Pose> { self.spawn_camera_framed(None) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cache::maps_dir;
+    use super::super::palette::palette;
+    use super::*;
+
+    /// The Ctrl magnet and the line duplicate on a real Halo 3 map: for every Forge structure of
+    /// Sandbox, a second copy left 0.4 wu short of the first is pulled flush against it, a copy the
+    /// scene has not built yet snaps through its original's faces, and a line of three stamped at
+    /// the piece's own extent touches end to end. Runs on the software adapter (no GPU work).
+    #[test]
+    #[ignore]
+    fn forge_pieces_snap_and_tile() {
+        use crate::snap;
+        let Some(c) = maps_dir().map(|d| d.join("sandbox.map")).filter(|p| p.is_file()).and_then(|p| H3Cache::open(&p).ok()) else { return };
+        let c = Arc::new(c);
+        let instance = wgpu::Instance::default();
+        let ad = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() })).expect("no software adapter");
+        assert_eq!(ad.get_info().device_type, wgpu::DeviceType::Cpu);
+        let (device, queue) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("h3-snap"),
+            required_features: ad.features() & wgpu::Features::TEXTURE_COMPRESSION_BC, required_limits: ad.limits(), memory_hints: wgpu::MemoryHints::MemoryUsage }, None)).unwrap();
+        let mr = hms_render::SceneRenderer::new(&device, &queue, (64, 64)).mesh_renderer_arc();
+        let mut es = H3ObjectScene::new(H3EditorAssets { cache: c.clone(), variant: None, canvas: None, scenario_owned: false,
+            collect: super::super::scene::H3EditorCollect::new(), world_bounds: (Vec3::ZERO, Vec3::ZERO) }, &device, &queue);
+        let rows: Vec<_> = palette(&c).into_iter().filter(|it| it.block == 3 && it.mode_tag.is_some()).collect();
+        assert!(rows.len() > 30, "{} structures", rows.len());
+        let object = |datum: u32, it: &super::super::palette::H3PaletteItem, pos: Vec3| ObjectInfo { datum, type_sig: 0, sig0: 0, sig1: 0, pos: pos.into(), health: 1.0, shield: 1.0,
+            mode_tag: super::super::edit::h3_tag(it.mode_tag.unwrap()), fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], attached: [0; 8], primary_tag: super::super::edit::h3_tag(it.tag), variant_name_sid: 0 };
+        let build = |es: &mut H3ObjectScene, objs: &[ObjectInfo]| for _ in 0..50 { ObjectScene::maybe_rebuild(es, objs, &HashMap::new(), &mr, &device, &queue); if !es.rebuild_pending { break; } };
+        let width = |es: &H3ObjectScene, d: u32| { let (a, b) = es.aabb_of(d).unwrap(); (a[0], b[0]) };
+        let (a_, b_, n_) = (0xD800_0001u32, 0xD800_0011u32, 0xD800_0021u32);
+        let (cfg, mut bad) = (snap::SnapCfg::default(), Vec::new());
+        for it in &rows {
+            build(&mut es, &[object(a_, it, Vec3::ZERO)]);
+            let (x0, x1) = width(&es, a_);
+            let ext = x1 - x0;
+            let objs = [object(a_, it, Vec3::ZERO), object(b_, it, Vec3::new(ext + 0.4, 0.05, 0.0))];
+            build(&mut es, &objs);
+            let mut cache = snap::PlaneCache::default();
+            let tag = objs[0].mode_tag;
+            match snap::solve_scene(&es, &[b_], &[a_], &|_| tag, Some(Vec3::X), false, &mut cache, &cfg) {
+                Some(r) => { es.translate_pick(b_, r.delta); let gap = width(&es, b_).0 - x1; /* the magnet mates real mesh faces, which may sit up to 3 cm inside the bounds measured here */ if !(-0.03..=0.01).contains(&gap) { bad.push(format!("{}: gap {gap:.3} after the snap", it.name)); } }
+                None => bad.push(format!("{}: nothing to snap to", it.name)),
+            }
+            // Shift+D: the new copy has no shape yet, its original's faces stand in
+            assert!(snap::source_faces(&es, &[n_], &|_| tag, &mut cache).is_empty());
+            let f = snap::faces_for_copy(snap::source_faces(&es, &[a_], &|_| tag, &mut cache), &[n_]);
+            assert!(f.len() >= 6 && f.iter().all(|f| f.datum == n_), "{}: {} faces", it.name, f.len());
+            // the line duplicate's flush step
+            build(&mut es, &[0u32, 1, 2].map(|k| object(a_ + k, it, Vec3::X * ext * k as f32)));
+            for k in 0..2 { assert!((width(&es, a_ + k).1 - width(&es, a_ + k + 1).0).abs() < 0.01, "{}: line gap", it.name); }
+        }
+        eprintln!("SNAP {} structures, {} not flush: {bad:#?}", rows.len(), bad.len());
+        assert!(bad.is_empty());
+    }
+
+    /// Every object outside the Forge palette, drawn ALONE through the editor's own object path
+    /// (`build_preview_meshes` -> `maybe_rebuild`), changes the picture. HMS_H3_SHEET=<dir> also
+    /// writes one contact sheet per map (rows in palette order, names on stderr).
+    /// Needs a GPU adapter; ignored so a plain `cargo test` never touches the desktop's GPU.
+    #[test]
+    #[ignore]
+    fn extra_objects_are_visible_in_the_editor() {
+        let maps = std::env::var("HMS_H3_SHEET_MAPS").unwrap_or_else(|_| "guardian".into());
+        let sheet = std::env::var("HMS_H3_SHEET").ok();
+        let instance = wgpu::Instance::default();
+        let Some(ad) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let (device, queue) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("h3-extra-sheet"),
+            required_features: ad.features() & wgpu::Features::TEXTURE_COMPRESSION_BC, required_limits: ad.limits(), memory_hints: wgpu::MemoryHints::MemoryUsage }, None)).unwrap();
+        const W: u32 = 256;
+        const H: u32 = 192;
+        const COLS: usize = 7;
+        let mut failed: Vec<String> = Vec::new();
+        for map in maps.split(',') {
+            let Some(c) = maps_dir().map(|d| d.join(format!("{map}.map"))).filter(|p| p.is_file()).and_then(|p| H3Cache::open(&p).ok()) else { continue };
+            let c = Arc::new(c);
+            let rows: Vec<_> = palette(&c).into_iter().filter(|it| it.block >= 7).collect();
+            let mut es = H3ObjectScene::new(H3EditorAssets { cache: c.clone(), variant: None, canvas: None, scenario_owned: false,
+                collect: super::super::scene::H3EditorCollect::new(), world_bounds: (Vec3::ZERO, Vec3::ZERO) }, &device, &queue);
+            let mut r = hms_render::SceneRenderer::new(&device, &queue, (W, H));
+            r.show_grid = false;
+            r.set_sun_dir(super::super::scene::placeholder_sun_dir());
+            r.set_scene_tints([1.0; 3], [1.0; 3]);
+            let mut fog = super::super::scene::default_fog();
+            for v in fog.iter_mut() { *v = 0.0; }
+            r.set_fog(&queue, &fog);
+            r.set_fixed_exposure(&queue, super::super::scene::fixed_exposure());
+            let mr = r.mesh_renderer_arc();
+            let mut cam = hms_render::Camera::default();
+            r.render(&device, &queue, &cam, 0.0);
+            let empty = r.capture_rgba(&device, &queue).0;
+            let nrows = rows.len().div_ceil(COLS);
+            let (sw, sh) = (W as usize * COLS, H as usize * nrows);
+            let mut out = vec![0u8; sw * sh * 4];
+            let mut unseen = Vec::new();
+            for (k, it) in rows.iter().enumerate() {
+                let built = es.build_preview_meshes(super::super::edit::h3_tag(it.tag), 0, Vec3::ZERO, &mr, &device, &queue);
+                let mut sky_sized = 0.0f32;
+                let lanes = match built {
+                    Ok((o, cu, h, hs, b, mn, mx)) => {
+                        let ctr = (mn + mx) * 0.5;
+                        let rad = ((mx - mn).length() * 0.5).max(0.05);
+                        sky_sized = rad;
+                        let dir = Vec3::new(0.55, 0.65, -0.52).normalize();
+                        cam.pos = ctr - dir * (rad / (cam.fov_y * 0.5).tan() * 1.05);
+                        cam.yaw = dir.y.atan2(dir.x);
+                        cam.pitch = dir.z.asin();
+                        cam.far = (rad * 20.0).max(100.0);
+                        let n = [o.len(), cu.len(), h.len(), hs.len(), b.len()];
+                        r.set_dynamic_meshes(o); r.set_dynamic_cutout_meshes(cu); r.set_dynamic_holo_meshes(h); r.set_dynamic_holo_solid_meshes(hs); r.set_dynamic_blend_meshes(b);
+                        n
+                    }
+                    Err(e) => { eprintln!("CELL {map} {k} {} NOT BUILT (pending {e})", it.name); unseen.push(it.name.clone()); continue }
+                };
+                for _ in 0..2 { r.render(&device, &queue, &cam, 0.0); }
+                let px = r.capture_rgba(&device, &queue).0;
+                let diff = px.chunks_exact(4).zip(empty.chunks_exact(4)).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 10)).count();
+                eprintln!("CELL {map} {k} (row {} col {}) {} lanes [opaque, cutout, holo, holo_solid, blend] {lanes:?} pixels {diff}", k / COLS, k % COLS, it.name);
+                // the sky domes / grids are kilometres of thin lines: framed whole they cover nothing
+                if diff < 60 && sky_sized <= 50.0 { unseen.push(it.name.clone()); }
+                for y in 0..H as usize {
+                    let d = ((k / COLS * H as usize + y) * sw + k % COLS * W as usize) * 4;
+                    out[d..d + W as usize * 4].copy_from_slice(&px[y * W as usize * 4..(y + 1) * W as usize * 4]);
+                }
+            }
+            if let Some(dir) = &sheet { crate::headless::write_png(&format!("{dir}/sheet_{map}.png"), &out, sw as u32, sh as u32).unwrap(); }
+            eprintln!("SHEET {map}: {} objects, {} not visible: {unseen:?}", rows.len(), unseen.len());
+            failed.extend(unseen.into_iter().map(|n| format!("{map}: {n}")));
+        }
+        assert!(failed.is_empty(), "{failed:?} draw nothing in the editor");
+    }
 }

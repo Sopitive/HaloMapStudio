@@ -191,20 +191,21 @@ fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
-/// Re-spell a placement byte from one game's bits to another's. Symmetry (0x04 | 0x08) is the same pair in
-/// every title; `not initially placed` is Reach / Halo 4 bit 4 (0x10) but Halo 3 bit 1 (0x02); `unique` is Reach /
-/// Halo 4 bit 5 (0x20) but Halo 3 bit 0 (0x01). Reach's physics (0x40 | 0x80), hide-unless-required and shortcut
-/// bits have no Halo 3 home and are dropped; Halo 3's unread bits 4-7 are not Reach's and are dropped too. An
+/// Re-spell a placement byte from one game's bits to another's. Bits 0-3 (unique, not initially placed,
+/// symmetric, asymmetric) are the same in every title. Physics is Reach / Halo 4 0x40 fixed, 0xC0 phased and
+/// Halo 3 0x40 fixed, 0x80 phased. Reach's hide-unless-required and shortcut bits have no Halo 3 home and are
+/// dropped, as are Halo 3's unread bits 4-5. An
 /// empty symmetry pair becomes "both", as the converter and a fresh drop do.
 pub fn translate_placement(from: Game, to: Game, p: u8) -> u8 {
     if (from == Game::Halo3) == (to == Game::Halo3) {
         return p;
     }
-    let sym = p & 0x0C;
+    // unique, not-at-start and the symmetry pair are the same bits in every title (#placement-bits);
+    // Halo 3 has no shortcut / hide-unless-required bits, and spells phased 0x80 where the others use 0xC0
     let out = if from == Game::Halo3 {
-        sym | if p & 0x02 != 0 { 0x10 } else { 0 } | if p & 0x01 != 0 { 0x20 } else { 0 }
+        p & 0x0F | if p & 0x80 != 0 { 0xC0 } else { p & 0x40 }
     } else {
-        sym | if p & 0x10 != 0 { 0x02 } else { 0 } | if p & 0x20 != 0 { 0x01 } else { 0 }
+        p & 0x0F | match p & 0xC0 { 0xC0 => 0x80, 0x40 => 0x40, _ => 0 }
     };
     if out & 0x0C == 0 { out | 0x0C } else { out }
 }
@@ -1787,23 +1788,22 @@ mod tests {
     }
 
     /// The placement byte is re-spelled between Halo 3 and the other games, losslessly for the bits both have
-    /// (symmetry, placed-at-start, unique), and is left alone between games that share a spelling.
+    /// (symmetry, placed-at-start, unique, physics), and is left alone between games that share a spelling.
     #[test]
     fn placement_flags_are_respelled_between_halo_3_and_the_rest() {
         use Game::*;
-        // Reach: 0x10 not-at-start, 0x20 unique; Halo 3: 0x02, 0x01
-        assert_eq!(translate_placement(Reach, Halo3, 0x0C | 0x10 | 0x20), 0x0C | 0x02 | 0x01);
-        assert_eq!(translate_placement(Halo3, Reach, 0x04 | 0x02), 0x04 | 0x10);
-        assert_eq!(translate_placement(Halo3, Halo4, 0x08 | 0x01), 0x08 | 0x20);
-        // Reach-only bits (physics, hide-unless-required, shortcut) have no Halo 3 home; an empty symmetry pair reads "both"
-        assert_eq!(translate_placement(Reach, Halo3, 0xC0 | 0x03), 0x0C);
-        // Halo 3's unread upper bits are not Reach's physics
-        assert_eq!(translate_placement(Halo3, Reach, 0x8C), 0x0C);
+        // unique 0x01 and not-at-start 0x02 are the same bits in every title; shortcut 0x10 and hide 0x20 have no Halo 3 home
+        assert_eq!(translate_placement(Reach, Halo3, 0x0C | 0x02 | 0x01 | 0x10 | 0x20), 0x0C | 0x02 | 0x01);
+        assert_eq!(translate_placement(Halo3, Reach, 0x04 | 0x02), 0x04 | 0x02);
+        assert_eq!(translate_placement(Halo3, Halo4, 0x08 | 0x01), 0x08 | 0x01);
+        // physics: phased is 0xC0 in Reach, 0x80 in Halo 3. Hide-unless-required and shortcut have no Halo 3 home; an empty symmetry pair reads "both"
+        assert_eq!(translate_placement(Reach, Halo3, 0xC0 | 0x30), 0x8C);
+        assert_eq!(translate_placement(Halo3, Reach, 0x8C), 0xCC);
         // same spelling: untouched
         assert_eq!(translate_placement(Reach, Halo4, 0xF3), 0xF3);
         assert_eq!(translate_placement(Halo3, Halo3, 0x8F), 0x8F);
         // round trip of the shared bits
-        for p in [0x04u8, 0x08, 0x0C, 0x04 | 0x10, 0x0C | 0x20, 0x08 | 0x10 | 0x20] {
+        for p in [0x4Cu8, 0xCC, 0x04, 0x08, 0x0C, 0x04 | 0x02, 0x0C | 0x01, 0x08 | 0x02 | 0x01] {
             assert_eq!(translate_placement(Halo3, Reach, translate_placement(Reach, Halo3, p)), p, "{p:#x}");
         }
     }

@@ -10,28 +10,31 @@
 // engine embeds near the `.mvar`/`scenario_map_variant` bounds-check asserts
 // (`c_variant_placement_flags_enum` / `c_variant_object_placement_flags_enum`):
 //
-//     hide_unless_required        // bit0
-//     is_shortcut                 // bit1
-//     asymmetric_placement        // bit2
-//     symmetric_placement         // bit3
-//     not_initially_placed        // bit4
-//     unique_spawn                // bit5
+//     unique_spawn                // bit0
+//     not_initially_placed        // bit1
+//     symmetric_placement         // bit2
+//     asymmetric_placement        // bit3
+//     is_shortcut                 // bit4
+//     hide_unless_required        // bit5
 //     _map_variant_hard_attachment   // (head `flags` field — see PlacedObject.flags)
 //     _map_variant_occupied_slot     // (head `flags` field)
 //
-// Cross-validated against the 6 distinct `placement` bytes in retail `forge_halo_hemorrhage.mvar`
-// (12, 44, 76, 108, 204, 236 — all decode cleanly under this layout: symmetric+asymmetric both set,
-// initially-placed, physics in bits 6-7). Note that "placed at start" is bit4 (inverted), not
-// bit1, and "gametype gating" is bit0 rather than bit5; both bits are 0 on every shipped variant.
+// #placement-bits  The strings sit in that order, bit 0 first (HMS read them backwards up to 1.8.0).
+// haloreach.dll agrees: bit1 -> live flag 0x100, which Network_ReplicateObjectSpawn (0x18017C2A8+0x75)
+// answers by registering the object's respawn slot and deleting it, so it arrives when its timer runs
+// out; bit4 -> refused at creation unless the gametype's "shortcuts on map" flag is set (0x18049CACF);
+// bit0 -> live flag 0x80, counted per slot by the spawn limits (0x18017C4FC). halo4.dll sub_1800B6574 makes the
+// same live flags from the same bits, and Halo 3 has the same bits 0-3. Shipped files fit: bit0 is on
+// weapons with long timers, bit1 on objects with a timer, bit5 on gametype pieces.
 //
 // `PlacedObject.placement` (8-bit placement-flags byte):
-pub const PLACE_HIDE_UNLESS_REQUIRED: u8 = 0x01; // bit0 — hide unless a gametype/megalo script requires this type
-pub const PLACE_IS_SHORTCUT: u8 = 0x02;          // bit1 — object is a navigation "shortcut"
-pub const PLACE_ASYMMETRIC: u8 = 0x04;           // bit2 — appears in ASYMMETRIC gametypes
-pub const PLACE_SYMMETRIC: u8 = 0x08;            // bit3 — appears in SYMMETRIC gametypes
-pub const PLACE_SYMMETRY_MASK: u8 = 0x0C;        // bits2-3 — 0 never, 1 asymmetric-only, 2 symmetric-only, 3 both ("Disregard" in the Forge menu)
-pub const PLACE_NOT_AT_START: u8 = 0x10;         // bit4 — INVERTED: CLEAR = "placed at match start" (spawns)
-pub const PLACE_UNIQUE_SPAWN: u8 = 0x20;         // bit5 — unique spawn
+pub const PLACE_UNIQUE_SPAWN: u8 = 0x01;         // bit0 - unique spawn
+pub const PLACE_NOT_AT_START: u8 = 0x02;         // bit1 - INVERTED: CLEAR = "placed at match start"; set = arrives after its respawn time
+pub const PLACE_SYMMETRIC: u8 = 0x04;            // bit2 - appears in SYMMETRIC gametypes
+pub const PLACE_ASYMMETRIC: u8 = 0x08;           // bit3 - appears in ASYMMETRIC gametypes
+pub const PLACE_SYMMETRY_MASK: u8 = 0x0C;        // bits2-3 - 0 no filter in Reach (0x18006F070), 1 symmetric-only, 2 asymmetric-only, 3 both ("Disregard" in the Forge menu)
+pub const PLACE_IS_SHORTCUT: u8 = 0x10;          // bit4 - only created when the gametype has "shortcuts on map"
+pub const PLACE_HIDE_UNLESS_REQUIRED: u8 = 0x20; // bit5 - hide unless a gametype/megalo script requires this type
 pub const PLACE_PHYSICS_MASK: u8 = 0xC0;         // bits6-7 — `forge_object_properties_physics`: 0 normal, 1 fixed, 3 phased (2 unused in Reach)
 // The most common retail placement (210/431 Hemorrhage objects): both symmetries set (appears
 // everywhere), initially placed, Normal physics = 0b0000_1100 = 12.
@@ -2285,6 +2288,58 @@ pub fn save_with_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Diagnostic: which placement bits the shipped variants use, on which kinds of object.
+    #[test]
+    #[ignore]
+    fn placement_bit_usage_probe() {
+        // halo3/maps -> the MCC folder -> haloreach
+        let Some(dir) = crate::h3::cache::maps_dir().and_then(|d| Some(d.parent()?.parent()?.join("haloreach"))) else { return };
+        let mut hist: std::collections::BTreeMap<(u8, u8), (usize, std::collections::BTreeMap<u8, usize>, String)> = Default::default();
+        let (mut files, mut objs) = (0, 0);
+        for sub in ["hopper_map_variants", "map_variants"] {
+            for e in std::fs::read_dir(dir.join(sub)).into_iter().flatten().flatten().filter(|e| e.path().extension().map_or(false, |x| x == "mvar")) {
+                let Some(v) = parse_variant(&e.path()) else { continue };
+                files += 1;
+                for o in &v.objects {
+                    objs += 1;
+                    for bit in [0x01u8, 0x02, 0x10, 0x20] {
+                        if o.placement & bit != 0 {
+                            let h = hist.entry((bit, o.cached_type)).or_default();
+                            h.0 += 1;
+                            *h.1.entry(o.respawn).or_default() += 1;
+                            h.2 = e.file_name().to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
+        }
+        // zones, channels and teams the shipped (not player-made) files actually use, per record type
+        let mut zones: std::collections::BTreeMap<u8, ([usize; 4], f32, std::collections::BTreeSet<u8>, std::collections::BTreeSet<u8>)> = Default::default();
+        for e in std::fs::read_dir(dir.join("hopper_map_variants")).into_iter().flatten().flatten().filter(|e| e.path().extension().map_or(false, |x| x == "mvar")) {
+            let Some(v) = parse_variant(&e.path()) else { continue };
+            for o in &v.objects {
+                let z = zones.entry(o.cached_type).or_default();
+                z.0[(o.boundary_shape & 3) as usize] += 1;
+                if o.boundary_shape > 0 { for k in 0..[0, 1, 3, 4][(o.boundary_shape & 3) as usize] { z.1 = z.1.max(o.boundary[k] as f32 / 2047.0 * 200.0); } }
+                if (12..=14).contains(&o.cached_type) { z.2.insert(o.tele_channel); }
+                z.3.insert(o.team);
+            }
+        }
+        for (ty, (shapes, largest, chans, teams)) in zones { eprintln!("ZONE type {ty}: none/sphere/cylinder/box {shapes:?} largest {largest:.1} channels {chans:?} teams {teams:?}"); }
+        // which gametype labels sit on objects limited to ONE symmetry
+        let mut by_label: std::collections::BTreeMap<String, [usize; 4]> = Default::default();
+        for e in std::fs::read_dir(dir.join("hopper_map_variants")).into_iter().flatten().flatten().filter(|e| e.path().extension().map_or(false, |x| x == "mvar")) {
+            let Some(v) = parse_variant(&e.path()) else { continue };
+            for o in &v.objects {
+                let l = v.labels.get(o.label_idx as usize).cloned().unwrap_or_default().to_lowercase();
+                by_label.entry(l).or_default()[(o.placement >> 2 & 3) as usize] += 1;
+            }
+        }
+        for (l, [never, b2, b3, both]) in by_label { if b2 + b3 > 0 { eprintln!("USAGE label {l:?}: never {never} bit2-only {b2} bit3-only {b3} both {both}"); } }
+        eprintln!("USAGE files {files} objects {objs}");
+        for ((bit, ty), (n, respawn, last)) in hist { eprintln!("USAGE bit 0x{bit:02x} type {ty} ({}) x{n} respawn {respawn:?} e.g. {last}", cached_type_name(ty)); }
+    }
 
     /// `encode_payload_counted` without the adds count.
     fn encode_payload(payload: &[u8], edits: &std::collections::HashMap<usize, ObjEdit>, adds: &[PlacedObject], header: Option<&HeaderEdits>) -> Vec<u8> {

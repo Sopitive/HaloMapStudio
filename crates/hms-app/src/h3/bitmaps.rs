@@ -66,6 +66,7 @@ pub fn format_desc(format: u16) -> Option<(i32, &'static str)> {
         0x00 | 0x01 | 0x02 => (-1, "A8/Y8"),
         0x03 => (-2, "A8Y8"),
         0x06 | 0x08 | 0x09 => (-2, "16bpp"),
+        0x16 => (-2, "V8U8"),
         _ => return None,
     })
 }
@@ -203,5 +204,41 @@ mod tests {
                 Err(err) => eprintln!("{}: {}x{} fmt {:#x} -> ERR {err} | seg {:?} pages {:?}", n.rsplit('\\').next().unwrap_or(""), info.w, info.h, info.format, seg, pages),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bump_sign {
+    use super::*;
+    /// Every bump map's block endpoints say which encoding it has: a mostly flat normal map sits
+    /// around 0x80 when unsigned and around 0x00 / 0xFF when signed.
+    #[test]
+    fn halo3_bump_maps_are_signed() {
+        let Some(dir) = super::super::cache::maps_dir() else { return };
+        let mut by: std::collections::BTreeMap<u16, [usize; 3]> = Default::default();
+        for map in ["guardian", "zanzibar"] {
+            let p = dir.join(format!("{map}.map"));
+            if !p.exists() { return; }
+            let c = H3Cache::open(&p).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for t in c.find_tags(b"rmsh") {
+                let m = crate::h3::materials::load_material(&c, t);
+                for n in ["bump_map", "bump_detail_map"] {
+                    let Some(b) = m.param(n) else { continue };
+                    if !seen.insert(b) || seen.len() > 160 { continue }
+                    let Ok((i, px)) = bitmap_pixels_avail(&c, b) else { continue };
+                    let e = by.entry(i.format).or_default();
+                    e[2] += 1;
+                    if !matches!(i.format, 0x21 | 0x27) { continue }
+                    let near = |v: u8, c: u8| (v.wrapping_sub(c) as i8).unsigned_abs() < 40;
+                    let (mut un, mut sn) = (0usize, 0usize);
+                    for blk in px.chunks_exact(8) { for &v in &blk[..2] { un += near(v, 0x80) as usize; sn += near(v, 0) as usize; } }
+                    e[(sn > un) as usize] += 1;
+                }
+            }
+        }
+        for (f, e) in &by { eprintln!("BUMP format {f:#x}: unsigned {} signed {} of {}", e[0], e[1], e[2]); }
+        let (u, s) = by.iter().filter(|(f, _)| matches!(**f, 0x21 | 0x27)).fold((0, 0), |a, (_, e)| (a.0 + e[0], a.1 + e[1]));
+        assert!(s > 50 && u * 20 < s, "unsigned {u} signed {s}");
     }
 }

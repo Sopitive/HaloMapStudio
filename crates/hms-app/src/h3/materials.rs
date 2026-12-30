@@ -80,7 +80,14 @@ pub struct H3Material {
     pub anim: Vec<H3AnimParam>,
     /// The render-method class (rmsh / rmtr / rmhg / rmd / rmfl / ...), `????` when unknown.
     pub class: [u8; 4],
+    /// Which atmosphere setting fogs it. #h3-sky-fog
+    pub fog: H3FogSource,
 }
+
+/// The render method's fog selection: render flags +0x34 (bit 0 = no fog, bit 1 = its own setting)
+/// and the setting index +0x38 (riverworld's `skydome` -> #1 `haze_skydome`; sun disks -> none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum H3FogSource { #[default] Scene, None, Setting(usize) }
 
 /// Blend mode of a Halo 3 render method, from its template's `blend_mode` option (the classic
 /// `shader` enum: 0 opaque, 1 additive, 2 multiply, 3 alpha_blend, 4 double_multiply,
@@ -109,6 +116,33 @@ impl H3Material {
     pub fn alpha_test(&self) -> bool {
         let opt_on = match &self.class { b"rmsh" | b"rmcs" | b"rmct" => self.opt(2) != 0, b"rmfl" => self.opt(1) != 0, _ => false };
         opt_on || self.params.iter().any(|(n, _)| n.eq_ignore_ascii_case("alpha_test_map"))
+    }
+    /// #h3-glow The self_illumination option, on the `shader` numbering (0 off, 1 simple,
+    /// 2 three_channel, 3 plasma, 4 from_diffuse, 5 illum_detail, 7 times_diffuse,
+    /// 8 simple_with_alpha_mask), with 6 = the halogram family's multilayer (its own option 8,
+    /// told apart by the `layer_depth` / `layers_of_4` constants its template compiles).
+    pub fn self_illum_opt(&self) -> u8 {
+        let raw = match &self.class { b"rmsh" | b"rmcs" | b"rmct" => self.opt(6), b"rmhg" => self.opt(1), _ => 0 };
+        if &self.class == b"rmhg" && self.float("layers_of_4").is_some() { return 6 }
+        match raw { 1..=5 | 7 | 8 if !(raw == 8 && &self.class == b"rmhg") => raw, _ => 0 }
+    }
+    /// Is this an ADDITIVE self-illum surface (a hologram, a lift beam, a plasma card)? Its image
+    /// is the glow; the base map, when it has one at all, is a grey placeholder.
+    /// An alpha-blended PLASMA (the sand jump pads) counts too: its colour is all self-illum over
+    /// the same placeholder, so it is drawn additively, without the blend's darkening.
+    pub fn is_glow(&self) -> bool {
+        match self.blend() { H3Blend::Additive => self.self_illum_opt() != 0, H3Blend::AlphaBlend | H3Blend::PremulAlpha => self.self_illum_opt() == 3, _ => false }
+    }
+    /// The brightest the glow gets from its static constants (0 = authored dark, e.g. a hologram
+    /// a script switches on).
+    pub fn glow_gain(&self) -> f32 {
+        let c = |n: &str, d: f32| self.float(n).map_or(d, |v| v[0].max(v[1]).max(v[2]));
+        let col = match self.self_illum_opt() {
+            2 => c("channel_a", 0.0).max(c("channel_b", 0.0)).max(c("channel_c", 0.0)),
+            3 => c("color_medium", 0.0).max(c("color_sharp", 0.0)).max(c("color_wide", 0.0)),
+            _ => c("self_illum_color", 1.0),
+        };
+        col * self.float("self_illum_intensity").map_or(1.0, |v| v[0]).max(0.0)
     }
     /// The `shader` albedo option (0 default, 1 detail_blend, 2 constant_color, 5
     /// three_detail_blend, 7 two_detail, ...) - the sky lane's albedo switch uses the same numbering.
@@ -161,6 +195,9 @@ pub struct H3Shading {
     pub env_specular: f32,
     pub env_tint: [f32; 3],
     pub env_roughness_scale: f32,
+    /// two_lobe_phong [normal power, glancing power, fresnel_curve_steepness] and
+    /// `analytical_anti_shadow_control`.
+    pub lobes: [f32; 4],
     /// `albedo_color` (rgb x a): the constant tint every `shader` albedo option multiplies in.
     pub albedo_color: [f32; 4],
 }
@@ -169,7 +206,7 @@ impl Default for H3Shading {
     fn default() -> Self {
         H3Shading { model: MM_DIFFUSE_ONLY, spec_mask: 0, env_mode: 0, diffuse_coefficient: 1.0, specular_coefficient: 0.0,
             roughness: 0.4, albedo_blend: 1.0, specular_tint: [1.0; 3], fresnel_color: [0.5; 3], analytical_specular: 0.0,
-            area_specular: 0.0, env_specular: 0.0, env_tint: [1.0; 3], env_roughness_scale: 1.0, albedo_color: [1.0; 4] }
+            area_specular: 0.0, env_specular: 0.0, env_tint: [1.0; 3], env_roughness_scale: 1.0, lobes: [10.0, 10.0, 5.0, 0.0], albedo_color: [1.0; 4] }
     }
 }
 
@@ -209,6 +246,10 @@ impl H3Material {
                 s.roughness = (2.0 / (p + 2.0)).sqrt().clamp(0.02, 1.0);
             }
         }
+        if let Some(v) = f1("normal_specular_power") { s.lobes[0] = v.max(0.0); }
+        if let Some(v) = f1("glancing_specular_power") { s.lobes[1] = v.max(0.0); }
+        if let Some(v) = f1("fresnel_curve_steepness") { s.lobes[2] = v.max(0.0); }
+        if let Some(v) = f1("analytical_anti_shadow_control") { s.lobes[3] = v.max(0.0); }
         // `albedo_specular_tint_blend` is two_lobe_phong's albedo_blend
         if self.float("albedo_blend").is_none() {
             if let Some(v) = f1("albedo_specular_tint_blend") { s.albedo_blend = v; }
@@ -303,10 +344,19 @@ fn pick_base(params: &[(String, usize)]) -> Option<usize> {
 }
 
 /// Decode one render-method tag: its named textures (from the rmt2 template) and the diffuse bitmap.
-pub fn load_material(c: &H3Cache, render_tag: usize) -> H3Material {
+pub fn load_material(c: &H3Cache, render_tag: usize) -> H3Material { load_material_at(c, render_tag, 0) }
+
+/// `load_material` for a tag whose render method does not start the tag: a particle (`prt3`) keeps its
+/// own at `OFF_PRT3_RENDER_METHOD`. #h3-effects
+pub fn load_material_at(c: &H3Cache, render_tag: usize, off: usize) -> H3Material {
     let mut m = H3Material { render_tag, name: c.tag_name(render_tag).to_string(), class: c.tag_class(render_tag).unwrap_or(*b"????"), ..Default::default() };
-    let Some(mt) = c.tag_meta(render_tag) else { return m };
+    let Some(mt) = c.tag_meta(render_tag).map(|t| t + off) else { return m };
     let d = c.data();
+    m.fog = match (d.u16_at(mt + 0x34), d.i32_at(mt + 0x38)) {
+        (f, _) if f & 1 != 0 => H3FogSource::None,
+        (f, i) if f & 2 != 0 && i >= 0 => H3FogSource::Setting(i as usize),
+        _ => H3FogSource::Scene,
+    };
     // Path A: the render_method's own Parameters block, if the cache kept it (named bitmaps).
     if let Some((n, o)) = c.block(mt + OFF_RM_PARAMETERS) {
         for i in 0..n.min(4096) {

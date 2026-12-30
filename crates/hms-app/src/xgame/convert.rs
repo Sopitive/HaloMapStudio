@@ -251,9 +251,14 @@ fn read_h4(cat: &Catalog, path: &Path, game: Game) -> Result<XVariant, String> {
 use crate::h3::edit::StorageRole;
 
 fn read_h3(cat: &Catalog, path: &Path) -> Result<XVariant, String> {
-    let v = crate::h3::mvar::parse_h3_variant(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut v = crate::h3::mvar::parse_h3_variant(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let canvas = canvas_of(Game::Halo3, v.map_id).unwrap_or_default();
     if canvas.is_empty() { return Err(format!("no installed Halo 3 map has id {} (the variant's canvas is not present)", v.map_id)); }
+    // an attached object is stored relative to its parent, which only the map can place #h3-link
+    if v.objects.iter().any(|o| o.flags & crate::h3::link::SLOT_RELATIVE != 0) {
+        let base = crate::h3::cache::maps_dir().map(|d| d.join(format!("{canvas}.map"))).and_then(|p| crate::h3::cache::H3Cache::open(&p).ok());
+        if let Some(w) = base.and_then(|c| crate::h3::link::in_world(&c, &v)) { v = w; }
+    }
     let mut out = XVariant {
         game_short: Game::Halo3.short_name().into(), path: path.to_path_buf(), title: v.header.name.clone(), author: v.header.author.clone(),
         description: v.header.description.clone(), canvas: canvas.clone(), map_id: v.map_id, bounds: v.bounds,
@@ -274,7 +279,7 @@ fn read_h3(cat: &Catalog, path: &Path) -> Result<XVariant, String> {
             team: if o.team == 0xFF { -1 } else { o.team as i8 }, color: None,
             spawn_time: o.spawn_time, spawn_sequence: if role == StorageRole::SpawnOrder && o.shared_storage != 255 { o.shared_storage as i32 } else { 0 }, user_data: 0,
             shape: o.boundary_shape, shape_wu: o.boundary,
-            // the neutral placement byte is Reach-spelled: Halo 3's unique / not-at-start bits move to Reach's
+            // the neutral placement byte is Reach-spelled: only Halo 3's phased bit differs
             object_type: o.object_type, placement: crate::prefab::translate_placement(Game::Halo3, Game::Reach, o.mp_flags), labels: Vec::new(),
             // the record's one shared byte is a channel, a clip count or a spawn order by object type, never all three
             tele_channel: if role == StorageRole::TeleporterChannel { o.shared_storage } else { 0 }, tele_passability: 0,
@@ -862,7 +867,7 @@ fn write_reach(cat: &Catalog, tmpl: &Template, canvas: &str, placed: &[&Placed],
         o.cached_type = c.object_type;
         // PLACEMENT: the SOURCE decides gametype visibility (symmetry, at-start, unique), the
         // TARGET decides PHYSICS. A Reach structure left at the default "normal" physics falls
-        // over the moment the round starts, and Halo 3 carries no physics field at all, so a
+        // over the moment the round starts, and most Halo 3 records leave physics normal, so a
         // structural piece with no physics to inherit is pinned FIXED.
         let phys = match (c.kind().is_gameplay(), p.src.placement & crate::mvar::PLACE_PHYSICS_MASK) {
             (true, _) => 0,
@@ -1045,7 +1050,7 @@ fn write_h3(cat: &Catalog, tmpl: &Template, canvas_map: &Path, canvas: &str, pla
         o.team = if p.src.team < 0 { crate::h3::palette::TEAM_NEUTRAL } else { (p.src.team as u8).min(8) };
         if p.src.spawn_time != 0 { o.spawn_time = p.src.spawn_time; }
         if p.src.shape != 0 && o.boundary_shape == p.src.shape { o.set_boundary(o.boundary_shape, p.src.shape_wu); }
-        // the shared byte by the TARGET object's role; the placement byte's four Halo 3 bits from the neutral (Reach-spelled) one
+        // the shared byte by the TARGET object's role; the placement byte's Halo 3 bits from the neutral (Reach-spelled) one
         match StorageRole::of(o.object_type) {
             StorageRole::TeleporterChannel if p.src.tele_channel != 0 => o.shared_storage = p.src.tele_channel,
             StorageRole::SpareClips if p.src.weapon_clips != 0 => o.shared_storage = p.src.weapon_clips,

@@ -21,9 +21,10 @@
 //! the sun; no analytic sun on top). A lit instance is its own draw (its stream is per instance);
 //! an instance with no usable stream gets the BSP's mean bake. Without a lightmap the placeholder
 //! sun stays. The bake is in the engine's HDR units (its exposure comes from Halo 3's own
-//! auto-exposure, not ported), so each BSP's bake is normalised by a gain that lands the mean
-//! exposed diffuse at BAKE_TARGET - a stand-in for that meter (the placeholder sky keeps the fixed
-//! exposure `FIXED_EXPOSURE`).
+//! auto-exposure, which lighting.rs `apply_post` runs), and everything here stays in them.
+//! Opaque and alpha-tested surfaces read the same lightmap again PER PIXEL in the shader, at the
+//! bumped normal (mesh.rs `h3_bsp_shade`); the vertex colour serves the blended lanes and the
+//! per-vertex-lit instances.
 //!
 //! `rmtr` terrain parts (riverworld's ground) go through the renderer's terrain pass: the
 //! template's `blend_map` weights its `base_map_m_N` x `detail_map_m_N` layers (sampler names
@@ -81,10 +82,8 @@ use super::materials::{load_material, H3Blend, H3Material};
 use hms_render::TerrainMaterialParams;
 use super::objects::{decode_model_mesh, load_model, load_placements, model_of, model_vertex_colors, placement_matrix, OFF_SCNR_SKIES, SCNR_SKY_ELEM};
 
-/// Mean exposed bake diffuse the per-BSP gain aims for (the auto-exposure stand-in).
-pub const BAKE_TARGET: f32 = 0.8;
-/// The fixed scene exposure every Halo 3 map renders at (no cfxs meter port yet); the bake
-/// gain is solved against it, so headless and GUI must use the same value.
+/// Exposure of the few test renders that have no map camera fx.
+#[cfg(test)]
 pub const FIXED_EXPOSURE: f32 = 0.25;
 
 /// The opened cache + the open-time log lines (+ the map variant riding on this load).
@@ -138,6 +137,7 @@ pub fn load_map_with_variant(map_path: &str, variant: Option<&std::path::Path>) 
 }
 
 /// The fixed exposure in force (HMS_EXPO_FIXED overrides, diagnostics only).
+#[cfg(test)]
 pub fn fixed_exposure() -> f32 {
     std::env::var("HMS_EXPO_FIXED").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(FIXED_EXPOSURE)
 }
@@ -162,11 +162,13 @@ pub fn default_fog() -> [f32; 28] {
 pub struct H3EditorCollect {
     pub soup: crate::decal_projector::TriSoup,
     pub obj_color: [f32; 4],
+    /// The structure light field the scenario objects were lit by. #h3-objlight
+    pub field: super::objlight::H3LightField,
     pub(super) tex: Option<TexCtx>,
 }
 
 impl H3EditorCollect {
-    pub fn new() -> Self { H3EditorCollect { soup: crate::decal_projector::TriSoup::new(4.0), obj_color: [1.0; 4], tex: None } }
+    pub fn new() -> Self { H3EditorCollect { soup: crate::decal_projector::TriSoup::new(4.0), obj_color: [1.0; 4], field: super::objlight::H3LightField::new(), tex: None } }
 }
 
 /// One decoded render model (its lod0 / default-permutation meshes in model space) for the
@@ -226,11 +228,98 @@ fn decode_model_geom_meshes(c: &H3Cache, model: &super::objects::H3Model, meshes
     Ok(g)
 }
 
-/// Draw a decoded model at `mats` (one draw per part, every instance), lit by the flat
-/// `color` (the static object path's lighting), into `out(lane, mesh)`.
-pub(super) fn upload_model_parts(tc: &mut TexCtx, mr: &MeshRenderer, geom: &H3ModelGeom, mats: &[Mat4], color: [f32; 4], out: &mut dyn FnMut(Lane, GpuMesh)) -> usize {
-    let mut drawn = 0usize;
+/// Does a decoded model show anything: a part that is neither cut away nor a glow whose authored
+/// constants are zero? #h3-glow
+pub(super) fn has_visible_part(tc: &mut TexCtx, geom: &H3ModelGeom) -> bool {
+    geom.meshes.iter().flat_map(|m| m.parts.iter()).any(|p| {
+        let Some(rt) = usize::try_from(p.material).ok().and_then(|k| geom.materials.get(k).copied().flatten()) else { return true };
+        let m = tc.material(rt).clone();
+        if m.is_glow() { return m.glow_gain() > 1e-3 }
+        if tc.alpha_cut(rt) { return false }
+        // an additive constant colour of black adds nothing (the invisible switches' `invis`)
+        if m.blend() == H3Blend::Additive && m.base.is_none() && m.albedo_opt() == 2 { return m.float("albedo_color").map_or(false, |v| v[0] + v[1] + v[2] > 1e-3) }
+        !matches!(tc.constant_color(rt), ConstColor::Cut)
+    })
+}
+
+/// One part of a dynamic object, on the lane its material draws in: an additive self-illum part
+/// through the glow lane, everything else through the engine object lane. None = the material is
+/// cut away. The ONE object draw law: the static build and the editor scene both call it (the
+/// editor used to carry a flat copy that never bound the self-illum maps, so its holograms drew
+/// their grey placeholder and its lift beams an opaque card). #h3-glow
+#[allow(clippy::too_many_arguments)]
+fn upload_object_draw(mr: &MeshRenderer, tc: &mut TexCtx, render_tag: Option<usize>, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4],
+    probes: &[super::objlight::H3ObjProbe], fallback: [f32; 4]) -> Option<(Lane, GpuMesh, bool)> {
     let (device, queue) = (tc.device.clone(), tc.queue.clone());
+    let mut tex = None;
+    if let (false, Some(rt)) = (tc.notex, render_tag) {
+        if tc.material(rt).is_glow() { return Some((Lane::Additive, upload_glow_part(mr, tc, rt, verts, idx, mats), true)); }
+        if tc.alpha_cut(rt) { return None }
+        // the object lane applies detail_map / albedo_color itself, so it takes the bare base map
+        tex = tc.material(rt).base.and_then(|b| tc.texture(b));
+        if tex.is_none() {
+            match tc.constant_color(rt) { ConstColor::Cut => return None, // the opaque object lane multiplies by albedo_color itself; the others do not
+                ConstColor::Color(v) => tex = Some(if tc.material(rt).blend() == H3Blend::Opaque { tc.white.clone() } else { v }), ConstColor::NotConstant => {} }
+        }
+    }
+    let textured = tex.is_some();
+    let lane = tc.lane_for(render_tag, textured);
+    let tex = tex.or_else(|| (!tc.notex).then(|| tc.grey.clone()));
+    Some((lane, upload_object_part(mr, &device, &queue, tc, render_tag, verts, idx, mats, tex.as_ref(), probes, fallback), textured))
+}
+
+/// An additive self-illum part on fs_holo lane 11 (mesh.rs), with the option's own maps, texcoord
+/// transforms and constants. A plasma's two noise maps scroll at their authored rates (it is their
+/// difference that draws the arcs); the other options' animated parameters are not played.
+fn upload_glow_part(mr: &MeshRenderer, tc: &mut TexCtx, rt: usize, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4]) -> GpuMesh {
+    let m = tc.material(rt).clone();
+    let opt = m.self_illum_opt();
+    let f4 = |n: &str, d: [f32; 4]| m.float(n).unwrap_or(d);
+    let f1 = |n: &str, d: f32| m.float(n).map_or(d, |v| v[0]);
+    let premul = |n: &str, w: f32| { let c = f4(n, [0.0; 4]); [c[0] * c[3], c[1] * c[3], c[2] * c[3], w] };
+    let intensity = f1("self_illum_intensity", 1.0);
+    let (an, bn) = if opt == 3 { ("noise_map_a", "noise_map_b") } else { ("self_illum_map", "self_illum_detail_map") };
+    let mut slot = |n: &str| m.param(n).and_then(|b| tc.texture(b));
+    let (a, b) = (slot(an), slot(bn));
+    let (c, cx) = match opt {
+        3 => (slot("alpha_mask_map"), m.xform("alpha_mask_map")),
+        4 | 7 => (tc.albedo(rt), m.xform("base_map")),
+        _ => (None, [1.0, 1.0, 0.0, 0.0]),
+    };
+    let c4 = f4("self_illum_color", [1.0; 4]);
+    let (c1, c2, c3, fine) = match opt {
+        2 => (premul("channel_a", 0.0), premul("channel_b", 0.0), premul("channel_c", 0.0), [intensity, 0.0, 0.0, 0.0]),
+        3 => (premul("color_medium", f1("thinness_medium", 1.0)), premul("color_sharp", f1("thinness_sharp", 1.0)), premul("color_wide", f1("thinness_wide", 1.0)), [intensity, 0.0, 0.0, 0.0]),
+        6 => ([c4[0], c4[1], c4[2], intensity], [0.0; 4], [0.0; 4], [f1("layer_depth", 0.0), f1("layer_contrast", 1.0), f1("texcoord_aspect_ratio", 1.0), f1("depth_darken", 1.0)]),
+        // simple_with_alpha_mask multiplies the colour's own alpha in too
+        8 => ([c4[0], c4[1], c4[2], intensity * c4[3]], [0.0; 4], [0.0; 4], [0.0; 4]),
+        _ => ([c4[0], c4[1], c4[2], intensity], [0.0; 4], [0.0; 4], [0.0; 4]),
+    };
+    let (ax, bx) = (m.xform(an), m.xform(bn));
+    // decode a slot when its bitmap is stored on a gamma curve (0 / 3 = linear data)
+    let gamma = |n: &str| m.param(n).and_then(|b| super::bitmaps::bitmap_info(&tc.c, b)).map_or(1.0, |i| if matches!(i.curve, 0 | 3) { 0.0 } else { 1.0 });
+    let (ag, bg) = (gamma(an), gamma(bn));
+    // a single-channel (BC4) mask carries its value in .r
+    let mask_r = m.param("alpha_mask_map").and_then(|b| super::bitmaps::bitmap_info(&tc.c, b)).map_or(0.0, |i| if h3_dxgi(i.format) == Some(80) { 1.0 } else { 0.0 });
+    let r = if opt == 3 { super::materials::layer_scroll_rates(&m.anim) } else { [[0.0; 2]; 4] };
+    let grey = tc.grey.clone();
+    let white: Vec<[f32; 4]> = vec![[1.0; 4]; mats.len()];
+    let (device, queue) = (tc.device.clone(), tc.queue.clone());
+    let mut gm = mr.upload_mesh(&device, &queue, verts, idx, mats, Some(&white), a.as_ref().or(Some(&grey)), b.as_ref().or(Some(&grey)), c.as_ref().or(Some(&grey)),
+        None, None, r[0], [ax[0], ax[1]], bx, 0.0, 0.0, [0.0, -1.0], c1, [r[1][0], r[1][1], opt as f32, 11.0], fine, [0.0; 4], c2, None,
+        true, 0.0, c3, None, None, [ax[2], ax[3], 0.0, 0.0], cx, None, None, [f1("layers_of_4", 1.0), 0.0, 0.0, 0.0], [ag, bg, mask_r, 0.0], None);
+    // edge_fade `simple` (halogram option 6): x lerp(edge_tint, center_tint, |N.V|^power)
+    if let (Some(e), Some(ce)) = (m.float("edge_fade_edge_tint"), m.float("edge_fade_center_tint")) {
+        gm.set_spec_tints(&queue, [e[0], e[1], e[2], f1("edge_fade_power", 1.0)], [ce[0], ce[1], ce[2], 1.0]);
+    }
+    gm
+}
+
+/// Draw a decoded model at `mats` (one draw per part, every instance), lit by the structure probe
+/// under each placement, into `out(lane, mesh)`.
+pub(super) fn upload_model_parts(tc: &mut TexCtx, mr: &MeshRenderer, geom: &H3ModelGeom, mats: &[Mat4], color: [f32; 4], field: &super::objlight::H3LightField, out: &mut dyn FnMut(Lane, GpuMesh)) -> usize {
+    let mut drawn = 0usize;
+    let probes = field.sample_mats(mats);
     for m in &geom.meshes {
         let verts: Vec<MeshVertex> = m.verts.iter().map(|v| MeshVertex { color, ..*v }).collect();
         for part in &m.parts {
@@ -238,21 +327,8 @@ pub(super) fn upload_model_parts(tc: &mut TexCtx, mr: &MeshRenderer, geom: &H3Mo
             let e = (s + part.index_count as usize).min(m.indices.len());
             if e < s + 3 { continue; }
             let render_tag = usize::try_from(part.material).ok().and_then(|k| geom.materials.get(k).copied().flatten());
-            let mut tex = None;
-            let mut cut = false;
-            if !tc.notex {
-                if let Some(rt) = render_tag {
-                    match tc.constant_color(rt) {
-                        ConstColor::Cut => cut = true,
-                        ConstColor::Color(v) => tex = Some(v),
-                        ConstColor::NotConstant => tex = tc.albedo(rt),
-                    }
-                }
-            }
-            if cut { continue }
-            let lane = tc.lane_for(render_tag, tex.is_some());
-            let tex = tex.or_else(|| (!tc.notex).then(|| tc.grey.clone()));
-            out(lane, upload_part(mr, &device, &queue, &verts, &m.indices[s..e], mats, tex.as_ref()));
+            let Some((lane, gm, _)) = upload_object_draw(mr, tc, render_tag, &verts, &m.indices[s..e], mats, &probes, color) else { continue };
+            out(lane, gm);
             drawn += 1;
         }
     }
@@ -285,17 +361,20 @@ pub struct H3Stats {
     /// hlmt variant child objects drawn at their markers (attach.rs). #h3-attach
     pub attachments: usize,
     /// The map's atmosphere fog uniform (lighting.rs; None = no atmosphere). #h3-fog
-    pub fog: Option<[f32; 28]>,
+    pub fog: Option<[f32; hms_render::FOG_UNIFORM_LEN]>,
+    /// The atmosphere settings the sky materials name for themselves.
+    pub sky_fog: super::lighting::SkyFog,
     /// BSP parts drawn through the renderer's water pass (`rmw`). #h3-water
     pub water_parts: usize,
     pub sky_parts: usize,
     /// BSP parts drawn through the terrain pass (rmtr layers).
     pub terrain_parts: usize,
+    /// BSP parts drawn by the per-pixel structure shader (`upload_bsp_part`).
+    pub pixel_parts: usize,
     pub lanes: Vec<(Lane, usize)>,
     /// Frame bounds of the playable clusters (`frame_bounds`), for the camera.
     pub bmin: Vec3,
     pub bmax: Vec3,
-    pub expo: f32,
     /// The map's `camera_fx_settings` (`cfxs`): the authored metering key, exposure band and
     /// bloom curve. None when the scenario names none. #h3-expo
     pub camera_fx: Option<super::lighting::H3CameraFx>,
@@ -327,6 +406,7 @@ fn bake_use(c: &H3Cache, bsp: &H3Bsp, lm: &H3Lightmap, mesh: usize, light: UseLi
     verts: &mut [MeshVertex], lm_uv: &mut Vec<[f32; 2]>) -> Result<LightingMode> {
     let m0 = mats.first().copied().unwrap_or(Mat4::IDENTITY);
     let wn = |n: [f32; 3]| m0.transform_vector3(Vec3::from(n)).normalize_or_zero();
+    let inv = m0.inverse();
     match light {
         UseLight::Cluster => {
             let uvs = cluster_lightmap_uvs(c, bsp, mesh, verts.len())?;
@@ -352,8 +432,14 @@ fn bake_use(c: &H3Cache, bsp: &H3Bsp, lm: &H3Lightmap, mesh: usize, light: UseLi
             let rec = pervertex_stream(c, bsp, vb, verts.len())?;
             for (k, v) in verts.iter_mut().enumerate() {
                 let (sh, i) = pervertex_probe(&rec[k * PERVERTEX_STRIDE..(k + 1) * PERVERTEX_STRIDE]);
-                let d = shade(&sh, i, wn(v.normal));
+                let n = wn(v.normal);
+                let d = shade(&sh, i, n);
                 v.color = [d[0], d[1], d[2], 0.0];
+                // the shader rotates the tangent slot by the instance matrix, so store it un-rotated
+                let (t, lin) = super::lightmaps::vertex_lanes(&sh, i, n);
+                let o = inv.transform_vector3(Vec3::new(t[0], t[1], t[2])).normalize_or_zero();
+                v.tangent = [o.x, o.y, o.z, t[3]];
+                v.uv2 = [lin, 0.0];
             }
             Ok(LightingMode::PerVertex)
         }
@@ -368,7 +454,8 @@ fn h3_dxgi(format: u16) -> Option<u32> {
         0x0F => 74,                            // DXT3 -> BC2
         0x10 => 77,                            // DXT5 -> BC3
         0x1E | 0x1F | 0x23 | 0x24 | 0x25 | 0x26 => 80, // DXT5a -> BC4
-        0x21 | 0x27 => 83,                     // DXN  -> BC5_UNORM
+        0x21 => 84,                            // DXN  -> BC5_SNORM (signed: 282 of 285 bump maps measured)
+        0x27 => 83,                            // two-channel mono+alpha -> BC5_UNORM
         _ => return None,
     })
 }
@@ -391,6 +478,15 @@ fn upload_bitmap(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, tag: u
         let n = info.w as usize * info.h as usize * 4;
         if bytes.len() < n { return Err(anyhow!("BGRA short: {} < {n}", bytes.len())); }
         Ok(hms_render::upload_texture_bgra(device, queue, &bytes[..n], info.w as u32, info.h as u32).0)
+    } else if info.format == 0x16 {
+        // V8U8: two signed bytes, the uncompressed bump maps
+        let n = info.w as usize * info.h as usize * 2;
+        if bytes.len() < n { return Err(anyhow!("V8U8 short: {} < {n}", bytes.len())); }
+        Ok(hms_render::upload_texture_rg8_snorm(device, queue, &bytes[..n], info.w as u32, info.h as u32).0)
+    } else if info.format <= 0x02 {
+        // the 8-bit masks (plasma alpha masks are A8)
+        let img = super::albedo::decode_rgba_bytes(&info, &bytes).ok_or_else(|| anyhow!("8-bit bitmap short: {} B", bytes.len()))?;
+        Ok(hms_render::upload_texture_rgba(device, queue, &img.px, img.w, img.h).0)
     } else {
         Err(anyhow!("uncompressed format {:#x} not modelled", info.format))
     }
@@ -524,21 +620,7 @@ impl TexCtx {
     pub(super) fn constant_color(&mut self, render_tag: usize) -> ConstColor {
         let m = self.material(render_tag).clone();
         if m.albedo_opt() != 2 || m.base.is_some() { return ConstColor::NotConstant }
-        if let Some(at) = m.param("alpha_test_map") {
-            let c = self.c.clone();
-            let a = *self.at_alpha.entry(at).or_insert_with(|| {
-                match super::albedo::decode_rgba(&c, at) {
-                    Some(img) => {
-                        let (mut s, mut n) = (0u64, 0u64);
-                        for p in img.px.chunks_exact(4).step_by(7) { s += p[3] as u64; n += 1; }
-                        s as f32 / n.max(1) as f32 / 255.0
-                    }
-                    None => 1.0,
-                }
-            });
-            // the engine's alpha_test threshold is well above a map that is black everywhere
-            if a < 0.02 { self.const_cut += 1; return ConstColor::Cut }
-        }
+        if self.alpha_cut(render_tag) { self.const_cut += 1; return ConstColor::Cut }
         let col = m.float("albedo_color").unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let (device, queue) = (self.device.clone(), self.queue.clone());
         let v = self.const_color.entry(render_tag).or_insert_with(|| {
@@ -548,6 +630,24 @@ impl TexCtx {
         }).clone();
         self.const_bound += 1;
         ConstColor::Color(v)
+    }
+
+    /// Does this material alpha-test on a map that is transparent EVERYWHERE (`z_invisible_quads`,
+    /// the invisible blockers' `color_black_alpha_black`)? The engine's threshold then rejects
+    /// every texel and the part is never drawn.
+    fn alpha_cut(&mut self, render_tag: usize) -> bool {
+        let Some(at) = self.material(render_tag).param("alpha_test_map") else { return false };
+        let c = self.c.clone();
+        *self.at_alpha.entry(at).or_insert_with(|| {
+            match super::albedo::decode_rgba(&c, at) {
+                Some(img) => {
+                    let (mut s, mut n) = (0u64, 0u64);
+                    for p in img.px.chunks_exact(4).step_by(7) { s += p[3] as u64; n += 1; }
+                    s as f32 / n.max(1) as f32 / 255.0
+                }
+                None => 1.0,
+            }
+        }) < 0.02
     }
 
     /// Does this render method cut out on an alpha-test map (foliage / grates)?
@@ -618,6 +718,7 @@ fn upload_object_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Qu
     let detail_xf = if detail.is_some() { m.xform("detail_map") } else { [0.0; 4] };
     let si_tex = m.param("self_illum_map").and_then(|b| tc.texture(b));
     let spec_tex = m.spec_mask_texture().and_then(|b| tc.texture(b));
+    let bump = m.param("bump_map").and_then(|b| tc.texture(b));
     let base_xf = m.xform("base_map");
     let tile = [if base_xf[0].abs() > 1e-6 { base_xf[0] } else { 1.0 }, if base_xf[1].abs() > 1e-6 { base_xf[1] } else { 1.0 }];
     // self_illumination `simple`: map x self_illum_color x intensity
@@ -641,13 +742,91 @@ fn upload_object_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Qu
         }
     }
     let mut gm = mr.upload_mesh(device, queue, verts, idx, mats, Some(&colors), tex, si_tex.as_ref(),
-        detail.as_ref(), None, None, [0.0, 0.0], tile, detail_xf, 0.0, 0.0, [0.0, -1.0], mat_spec2,
-        [0.0; 4], fine, [0.0; 4], env_ctl, None, true, matmodel, si_ctl, None,
-        spec_tex.as_ref(), [0.0; 4], [1.0, 1.0, 0.0, 0.0], None, None, xbump, [0.0; 4], None);
+        detail.as_ref(), bump.as_ref(), None, [0.0, 0.0], tile, detail_xf, 0.0, 0.0, [0.0, -1.0], mat_spec2,
+        sh.lobes, fine, m.xform("bump_map"), env_ctl, None, true, matmodel, si_ctl, None,
+        spec_tex.as_ref(), [0.0; 4], [1.0, 1.0, 0.0, 0.0], None, None, xbump, [if bump.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], None);
     gm.set_spec_tints(queue, [sh.specular_tint[0], sh.specular_tint[1], sh.specular_tint[2], sh.roughness],
         [sh.fresnel_color[0], sh.fresnel_color[1], sh.fresnel_color[2], sh.albedo_blend]);
     gm.set_instance_probes(queue, &pr);
     gm
+}
+
+/// The Halo 3 lightmap as the renderer's per-pixel inputs (mode 3 = the SH atlas packing).
+fn lightmap_inputs(a: &[wgpu::TextureView; 4]) -> hms_render::LightmapInputs {
+    hms_render::LightmapInputs { dm: a[0].clone(), sdm: a[1].clone(), sdm1: Some(a[2].clone()), sdm2: Some(a[3].clone()), hdr: 1.0, k: 1.0, mode: 3.0 }
+}
+
+enum BspPart { Drawn(GpuMesh), Cut }
+
+/// One opaque / alpha-tested BSP part through the structure shader (mesh.rs `h3_bsp_shade`, which
+/// documents every lane): the albedo option's layers, bump maps, specular + environment and self
+/// illumination of the render method, lit by the lightmap `atlas` per pixel (None = the vertex
+/// light). None = the material has no surface colour this lane can bind (the caller draws it flat).
+#[allow(clippy::too_many_arguments)]
+fn upload_bsp_part(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, tc: &mut TexCtx, rt: usize,
+    verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], atlas: Option<&[wgpu::TextureView; 4]>) -> Option<BspPart> {
+    let m = tc.material(rt).clone();
+    let sh = m.shading();
+    let sane = |c: [f32; 4]| if c[..3].iter().all(|v| v.is_finite() && (0.0..=8.0).contains(v)) { c } else { [1.0; 4] };
+    let mut opt = m.albedo_opt();
+    let mut tint = sane(sh.albedo_color);
+    let base = match tc.constant_color(rt) {
+        ConstColor::Cut => return Some(BspPart::Cut),
+        ConstColor::Color(v) => { opt = 0; tint = [1.0; 4]; v }
+        ConstColor::NotConstant => tc.texture(m.base?)?,
+    };
+    let mut bits = 0u32;
+    let mut layer = |tc: &mut TexCtx, bit: u32, names: &[&str]| -> (Option<wgpu::TextureView>, [f32; 4]) {
+        for n in names {
+            if let Some(v) = m.param(n).and_then(|b| tc.texture(b)) { bits |= bit; return (Some(v), m.xform(n)); }
+        }
+        (None, [1.0, 1.0, 0.0, 0.0])
+    };
+    let (d1, d1x) = layer(tc, 1, &["detail_map"]);
+    let (d2, d2x) = layer(tc, 2, &["detail_map2"]);
+    let (d3, d3x) = layer(tc, 4, match opt { 6 => &["detail_map_overlay"], 8 => &["color_mask_map"], _ => &["detail_map3"] });
+    let (bump, bumpx) = layer(tc, 8, &["bump_map"]);
+    let (bdet, bdetx) = layer(tc, 16, &["bump_detail_map"]);
+    let bxf = m.xform("base_map");
+    let nz = |v: f32| if v.abs() > 1e-6 { v } else { 1.0 };
+    // color_mask divides each tint by neutral_gray
+    let neutral = m.float("neutral_gray").unwrap_or([1.0; 4]);
+    let over = |c: [f32; 4]| { let c = sane(c); [c[0] / nz(neutral[0]), c[1] / nz(neutral[1]), c[2] / nz(neutral[2]), c[3]] };
+    let (mut c2, mut c3) = ([1.0f32; 4], [1.0f32; 4]);
+    if opt == 8 {
+        tint = over(tint);
+        c2 = over(m.float("albedo_color2").unwrap_or([1.0; 4]));
+        c3 = over(m.float("albedo_color3").unwrap_or([1.0; 4]));
+    }
+    // self illumination: colour x intensity; three_channel (2) carries its other two colours
+    let si_int = m.float("self_illum_intensity").map_or(1.0, |v| v[0]);
+    let col = |n: &str| { let c = m.float(n).unwrap_or([1.0; 4]); [c[0] * si_int, c[1] * si_int, c[2] * si_int] };
+    let mut si = m.self_illum_opt();
+    let si_tex = m.param("self_illum_map").and_then(|b| tc.texture(b));
+    if matches!(si, 3 | 6) || (si != 4 && si_tex.is_none()) || (si == 2 && opt == 8) { si = 0; }
+    let sic = if si == 2 {
+        let (b, c) = (col("channel_b"), col("channel_c"));
+        c2 = [b[0], b[1], b[2], 1.0];
+        c3 = [c[0], c[1], c[2], 1.0];
+        col("channel_a")
+    } else { col("self_illum_color") };
+    let spec_tex = m.spec_mask_texture().and_then(|b| tc.texture(b));
+    let smode = if sh.spec_mask == 3 && spec_tex.is_none() { 0 } else { sh.spec_mask } as f32;
+    let at = m.param("alpha_test_map").and_then(|b| tc.texture(b));
+    let atx = if at.is_some() { m.xform("alpha_test_map") } else { bxf };
+    let mut gm = mr.upload_mesh(device, queue, verts, idx, mats, None, Some(&base), si_tex.as_ref(),
+        d1.as_ref(), bump.as_ref(), d2.as_ref(), [0.0, 0.0], [nz(bxf[0]), nz(bxf[1])], d1x, 0.0, 0.0, [bxf[2], bxf[3]],
+        [sh.specular_coefficient, sh.analytical_specular, sh.area_specular, sh.env_specular],
+        bumpx, [sh.diffuse_coefficient.max(0.0), smode, tint[3], sh.env_mode as f32], d2x,
+        [sh.env_tint[0], sh.env_tint[1], sh.env_tint[2], sh.env_roughness_scale],
+        atlas.map(lightmap_inputs), false, 50.0 + opt as f32, [si as f32, sic[0], sic[1], sic[2]], at.as_ref(),
+        spec_tex.as_ref(), atx, d3x, d3.as_ref(), bdet.as_ref(), [tint[0], tint[1], tint[2], 0.0], [bits as f32, sh.lobes[3], 0.0, 0.0], None);
+    let h = |a: f32, b: f32| half::f16::from_f32(a).to_bits() as u32 | (half::f16::from_f32(b).to_bits() as u32) << 16;
+    let coef = m.float("bump_detail_coefficient").map_or(1.0, |v| v[0]);
+    gm.set_h3_bsp_lanes(queue, [sh.specular_tint[0], sh.specular_tint[1], sh.specular_tint[2], sh.roughness],
+        [sh.fresnel_color[0], sh.fresnel_color[1], sh.fresnel_color[2], sh.albedo_blend], c2, c3,
+        [h(bdetx[0], bdetx[1]), h(bdetx[2], bdetx[3]), h(coef, sh.lobes[2]), h(sh.lobes[0], sh.lobes[1])], sh.model as f32);
+    Some(BspPart::Drawn(gm))
 }
 
 /// A decoded `rmtr` terrain material: the blend map + up to four base / detail layers with
@@ -660,6 +839,10 @@ struct TerrainLayers {
     base_xf: [[f32; 4]; 4],
     detail: [Option<wgpu::TextureView>; 4],
     detail_xf: [[f32; 4]; 4],
+    bump: [Option<wgpu::TextureView>; 4],
+    bump_xf: [[f32; 4]; 4],
+    dbump: [Option<wgpu::TextureView>; 4],
+    dbump_xf: [[f32; 4]; 4],
 }
 
 impl TexCtx {
@@ -670,7 +853,8 @@ impl TexCtx {
         let m = self.material(render_tag).clone();
         if &m.class != b"rmtr" { return None; }
         let blend = m.param("blend_map").and_then(|b| self.texture(b))?;
-        let mut t = TerrainLayers { blend, blend_xf: m.xform("blend_map"), base: [None, None, None, None], base_xf: [[1.0, 1.0, 0.0, 0.0]; 4], detail: [None, None, None, None], detail_xf: [[1.0, 1.0, 0.0, 0.0]; 4] };
+        let mut t = TerrainLayers { blend, blend_xf: m.xform("blend_map"), base: [None, None, None, None], base_xf: [[1.0, 1.0, 0.0, 0.0]; 4], detail: [None, None, None, None], detail_xf: [[1.0, 1.0, 0.0, 0.0]; 4],
+            bump: [None, None, None, None], bump_xf: [[1.0, 1.0, 0.0, 0.0]; 4], dbump: [None, None, None, None], dbump_xf: [[1.0, 1.0, 0.0, 0.0]; 4] };
         let mut any = false;
         for l in 0..4 {
             let bn = format!("base_map_m_{l}");
@@ -679,6 +863,11 @@ impl TexCtx {
             t.base_xf[l] = m.xform(&bn);
             t.detail[l] = m.param(&dn).and_then(|b| self.texture(b));
             t.detail_xf[l] = m.xform(&dn);
+            let (un, vn) = (format!("bump_map_m_{l}"), format!("detail_bump_m_{l}"));
+            t.bump[l] = m.param(&un).and_then(|b| self.texture(b));
+            t.bump_xf[l] = m.xform(&un);
+            t.dbump[l] = m.param(&vn).and_then(|b| self.texture(b));
+            t.dbump_xf[l] = m.xform(&vn);
             any |= t.base[l].is_some();
         }
         any.then_some(t)
@@ -748,13 +937,15 @@ fn mean_texel_linear(c: &H3Cache, bitm: usize) -> Option<[f32; 3]> {
 
 /// One terrain part through the renderer's terrain pass, one upload per placement matrix.
 /// The layer weights come from the blend map at its own transform, normalised over the ACTIVE
-/// (bound) layers; every base decodes as sRGB (2.2) like the mesh path's albedo. No bump layers
-/// (the Halo 3 terrain bump / detail-bump / specular terms are not carried).
-fn upload_terrain(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, grey: &wgpu::TextureView, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], t: &TerrainLayers) -> Vec<GpuMesh> {
+/// (bound) layers; every base decodes as sRGB (2.2) like the mesh path's albedo. The bump and
+/// detail-bump layers bend the normal the lightmap `atlas` is read at; no terrain specular.
+#[allow(clippy::too_many_arguments)]
+fn upload_terrain(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue, grey: &wgpu::TextureView, verts: &[MeshVertex], idx: &[u32], mats: &[Mat4], t: &TerrainLayers, atlas: Option<&[wgpu::TextureView; 4]>) -> Vec<GpuMesh> {
     fn view<'v>(v: &'v Option<wgpu::TextureView>, grey: &'v wgpu::TextureView) -> &'v wgpu::TextureView { v.as_ref().unwrap_or(grey) }
     let bv = [view(&t.base[0], grey), view(&t.base[1], grey), view(&t.base[2], grey), view(&t.base[3], grey)];
     let dv = [view(&t.detail[0], grey), view(&t.detail[1], grey), view(&t.detail[2], grey), view(&t.detail[3], grey)];
-    let flat = [grey; 4];
+    let uv = [view(&t.bump[0], grey), view(&t.bump[1], grey), view(&t.bump[2], grey), view(&t.bump[3], grey)];
+    let wv = [view(&t.dbump[0], grey), view(&t.dbump[1], grey), view(&t.dbump[2], grey), view(&t.dbump[3], grey)];
     let on = |v: &Option<wgpu::TextureView>| if v.is_some() { 1.0 } else { 0.0 };
     let tile = |x: &[f32; 4]| [x[0], x[1]];
     let off = |x: &[f32; 4]| [x[2], x[3]];
@@ -767,14 +958,14 @@ fn upload_terrain(mr: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue,
         global_tint: [1.0, 1.0, 1.0, 0.0],
         active: [on(&t.base[0]), on(&t.base[1]), on(&t.base[2]), on(&t.base[3])],
         detail_present: [on(&t.detail[0]), on(&t.detail[1]), on(&t.detail[2]), on(&t.detail[3])],
-        bump_tile: [[1.0, 1.0]; 4], bump_offset: [[0.0, 0.0]; 4], bump_present: [0.0; 4],
-        detail_bump_tile: [[1.0, 1.0]; 4], detail_bump_offset: [[0.0, 0.0]; 4], detail_bump_present: [0.0; 4],
+        bump_tile: std::array::from_fn(|l| tile(&t.bump_xf[l])), bump_offset: std::array::from_fn(|l| off(&t.bump_xf[l])), bump_present: std::array::from_fn(|l| on(&t.bump[l])),
+        detail_bump_tile: std::array::from_fn(|l| tile(&t.dbump_xf[l])), detail_bump_offset: std::array::from_fn(|l| off(&t.dbump_xf[l])), detail_bump_present: std::array::from_fn(|l| on(&t.dbump[l])),
         uv_density: 0.0, dbb_mode: 0.0, dbb_slope: 0.0, dbb_offset: 0.0,
         blend_target: [[0.0; 4]; 4], blend_max: [0.0; 4],
         base_curve: [2.2; 4], detail_curve: [2.2; 4],
-        bump_snorm: [0.0; 4], detail_bump_snorm: [0.0; 4],
+        bump_snorm: [1.0; 4], detail_bump_snorm: [1.0; 4],
     };
-    mats.iter().map(|m| mr.upload_terrain_mesh(device, queue, verts, idx, bv, dv, &t.blend, flat, flat, &params, None, *m)).collect()
+    mats.iter().map(|m| mr.upload_terrain_mesh(device, queue, verts, idx, bv, dv, &t.blend, uv, wv, &params, atlas.map(lightmap_inputs), *m)).collect()
 }
 
 /// Per-lane upload batches of one build unit, flushed to `emit` in one go per lane.
@@ -809,7 +1000,7 @@ pub fn build_meshes(
 ) -> Result<H3Stats> {
     let t0 = std::time::Instant::now();
     let c: &H3Cache = &loaded.cache;
-    let mut st = H3Stats { expo: fixed_exposure(), ..Default::default() };
+    let mut st = H3Stats::default();
     let cancelled = || cancel.map_or(false, |f| f.load(Ordering::Relaxed));
 
     let sbsps = c.find_tags(b"sbsp");
@@ -826,9 +1017,8 @@ pub fn build_meshes(
     // the exposed mean bake over every BSP (the scenario objects' flat light), summed over uses
     let mut world_bake = [0f64; 3];
     let mut world_bake_n = 0usize;
-    // bake-weighted mean of the per-BSP gains: the sky lane is emissive at the SCENE exposure
-    // in-engine, so it must carry the same auto-exposure stand-in as the lit geometry or the
-    // dome sits ~14x darker than the map it surrounds (guardian's skydome_dark read near-black).
+    // bake-weighted mean of the per-BSP gains (1 unless HMS_H3_BAKE_GAIN overrides it): the sky and
+    // the fog carry the same one as the lit geometry
     let mut world_gain = 0f64;
     // the object light field (objlight.rs): filled per BSP below, sampled per placement when the
     // scenario / variant objects are drawn. #h3-objlight
@@ -979,9 +1169,8 @@ pub fn build_meshes(
         }
         if lm_fail > 5 { log(format!("h3: {lm_fail} uses failed to bake (flat)")); }
         let mean_bake = if bake_n > 0 { [(bake_sum[0] / bake_n as f64) as f32, (bake_sum[1] / bake_n as f64) as f32, (bake_sum[2] / bake_n as f64) as f32] } else { [1.0; 3] };
-        // the bake gain: mean exposed diffuse -> BAKE_TARGET (see the module doc)
         let mean_lum = 0.2126 * mean_bake[0] + 0.7152 * mean_bake[1] + 0.0722 * mean_bake[2];
-        let gain = gain_override.unwrap_or(if bake_n > 0 && mean_lum > 1e-4 { (BAKE_TARGET / (mean_lum * st.expo)).clamp(0.05, 1000.0) } else { 1.0 });
+        let gain = gain_override.unwrap_or(1.0);
         if lm.is_some() {
             log(format!("h3: bsp '{}' bake mean {:?} (lum {mean_lum:.4}) over {bake_n} verts -> gain {gain:.2}; per-pixel lum {:.4} ({pp_n} verts) vs per-vertex lum {:.4} ({pv_n} verts)",
                 bsp.name, mean_bake, if pp_n > 0 { pp_sum / pp_n as f64 } else { 0.0 }, if pv_n > 0 { pv_sum / pv_n as f64 } else { 0.0 }));
@@ -992,9 +1181,16 @@ pub fn build_meshes(
         // An object's probe is the structure's lightmap read at the lit surface beneath it -
         // the engine's `static_sh` lighting point (objlight.rs). #h3-objlight
         let field_lm = lm.as_ref().map(|l| field.add_lightmap(l.clone(), gain));
+        // the same lightmap for the per-pixel lanes (skipped under a diagnostic gain)
+        let atlas: Option<[wgpu::TextureView; 4]> = lm.as_ref().filter(|_| gain == 1.0).map(|l| {
+            super::lightmaps::atlas_rgba16f(l).map(|b| hms_render::upload_texture_rgba16f_nomip(device, queue, &b, l.w as u32, l.h as u32).0)
+        });
         let mut lanes = LaneBatches::default();
         for dec in decoded {
             let Decoded { mut verts, dm, mats, lit, lm_uv } = dec;
+            // per-pixel lit: the vertices carry the lightmap uv
+            let atlas = atlas.as_ref().filter(|_| lit && !lm_uv.is_empty() && lm_uv.len() == verts.len());
+            if atlas.is_some() { for (v, uv) in verts.iter_mut().zip(&lm_uv) { v.uv2 = *uv; } }
             if let Some(fl) = field_lm {
                 if lit && lm_uv.len() == verts.len() && !lm_uv.is_empty() {
                     let pos: Vec<[f32; 3]> = verts.iter().map(|v| v.pos).collect();
@@ -1061,8 +1257,27 @@ pub fn build_meshes(
                     st.tris += idx.len() / 3 * mats.len();
                     st.tex_ok += 1;
                     st.terrain_parts += 1;
-                    for gm in upload_terrain(mr, device, queue, &tc.grey, &verts, idx, &mats, &t) { lanes.push(Lane::Terrain, gm); }
+                    for gm in upload_terrain(mr, device, queue, &tc.grey, &verts, idx, &mats, &t, atlas) { lanes.push(Lane::Terrain, gm); }
                     continue;
+                }
+                // opaque / cutout surfaces: the engine's own per-pixel shader
+                if let Some(rt) = render_tag.filter(|_| !tc.notex && !tc.noalbedo) {
+                    let lane = tc.lane_for(Some(rt), true);
+                    if matches!(lane, Lane::Opaque | Lane::AlphaTest) {
+                        if let Some(gm) = upload_bsp_part(mr, device, queue, &mut tc, rt, &verts, idx, &mats, atlas) {
+                            match gm {
+                                BspPart::Cut => {}
+                                BspPart::Drawn(gm) => {
+                                    st.draws += 1;
+                                    st.tris += idx.len() / 3 * mats.len();
+                                    st.tex_ok += 1;
+                                    st.pixel_parts += 1;
+                                    lanes.push(lane, gm);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let mut tex: Option<wgpu::TextureView> = None;
                 if !tc.notex {
@@ -1115,10 +1330,10 @@ pub fn build_meshes(
     let scene_gain = if world_bake_n > 0 { (world_gain / world_bake_n as f64) as f32 } else { 1.0 };
     if std::env::var("HMS_H3_NOFOG").is_err() {
         if let Some(a) = super::lighting::scene_atmosphere(c) {
-            let f = a.fog_uniform(scene_gain, 1.0 / st.expo.max(1e-3));
+            let f = a.fog_uniform(scene_gain, 0.0);
             log(format!("h3 fog: atmosphere '{}' (engine two-species) -> inscatter [{:.3} {:.3} {:.3}] bias {:.1} sun/beta [{:.3} {:.3} {:.3}] max {:.0} | beta_m {:?} beta_p {:?} ref {:.1} mie_h {:.1} ray_h {:.1} g {:.2} sun_dir [{:.2} {:.2} {:.2}] (scene gain {scene_gain:.2})",
                 a.name, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], &f[8..11], &f[12..15], f[11], f[19], f[23], f[27] * 0.5, f[24], f[25], f[26]));
-            st.fog = Some(f);
+            st.fog = Some(st.sky_fog.uniform(Some(f))); // the sky's own settings join below, once its materials are read
         } else {
             log("h3 fog: no enabled atmosphere setting selected (clear)".to_string());
         }
@@ -1129,6 +1344,11 @@ pub fn build_meshes(
         if cancelled() { anyhow::bail!("cancelled"); }
         let sky_gain = scene_gain;
         let sky = build_sky(c, device, queue, mr, &mut tc, &mut st, sky_gain, log);
+        if !st.sky_fog.slots.is_empty() && std::env::var("HMS_H3_NOFOG").is_err() {
+            let scene = st.fog.map(|f| std::array::from_fn(|k| f[k]));
+            st.fog = Some(st.sky_fog.uniform(scene));
+            log(format!("h3 fog: the sky names its own settings {:?}", st.sky_fog.slots.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
+        }
         if !sky.is_empty() { st.lane_add(Lane::Sky, sky.len()); emit(Lane::Sky, sky); }
     }
     done_units += 1;
@@ -1152,15 +1372,16 @@ pub fn build_meshes(
     progress(done_units, total_units);
 
     log(format!("h3: uploaded {} meshes / {} part draws ({} placed triangles); instances: {} drawn, {} skipped; \
-        textures: {} bound, {} flat ({} resolve->upload failures), {} bitmaps cached; objects: {} placed, {} skipped, {} attachments; variant objects: {} placed, {} skipped; sky: {} parts; terrain: {} parts; water: {} parts",
+        textures: {} bound, {} flat ({} resolve->upload failures), {} bitmaps cached; objects: {} placed, {} skipped, {} attachments; variant objects: {} placed, {} skipped; sky: {} parts; terrain: {} parts; water: {} parts; per-pixel surfaces: {}",
         st.meshes, st.draws, st.tris, st.instances_drawn, st.instances_skipped, st.tex_ok, st.flat, st.tex_fail, tc.uploaded(),
-        st.objects_placed, st.objects_skipped, st.attachments, st.variant_placed, st.variant_skipped, st.sky_parts, st.terrain_parts, st.water_parts));
+        st.objects_placed, st.objects_skipped, st.attachments, st.variant_placed, st.variant_skipped, st.sky_parts, st.terrain_parts, st.water_parts, st.pixel_parts));
     log(format!("h3 albedo: {} materials composited (engine calc_albedo_*: base x detail x DETAIL_MULTIPLIER), {} bound as a plain base_map (HMS_H3_NOALBEDO reverts); constant_color: {} parts bound to their albedo_color, {} alpha-tested away", tc.alb_made, tc.alb_plain, tc.const_bound, tc.const_cut));
     log(format!("h3: lighting: {} uses per-pixel bake, {} per-vertex bake, {} mean-bake flat, {} placeholder sun", st.lm_pp, st.lm_pv, st.lm_mean, st.lm_none));
     if let Some(ed) = editor.as_deref_mut() {
         ed.soup.rebalance(8);
         ed.soup.shrink();
         ed.obj_color = obj_color;
+        ed.field = std::mem::replace(&mut field, super::objlight::H3LightField::new());
         ed.tex = Some(tc);
         log(format!("h3 editor collect: {} BSP triangles in the pick soup", ed.soup.len()));
     }
@@ -1202,13 +1423,15 @@ fn build_sky(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &MeshR
                 // a constant_color part (albedo option 2, no base map) is REAL only through its
                 // vertex colours x `albedo_color`; anything else without a diffuse is skipped
                 // (never a flat white dome)
-                let constant = m.albedo_opt() == 2 && m.base.is_none() && vcols.is_some();
-                let tex = match (m.base.and_then(|b| tc.texture(b)), constant) {
+                let si_param = m.param("self_illum_map");
+                // a dome's `base` can be its self-illum map (the first diffuse-like sampler)
+                let constant = m.albedo_opt() == 2 && (vcols.is_some() || si_param.is_some());
+                let tex = match (m.base.filter(|_| !constant).and_then(|b| tc.texture(b)), constant) {
                     (Some(t), _) => t,
                     (None, true) => tc.white.clone(),
                     (None, false) => { skipped += 1; continue }
                 };
-                let albedo_color = if constant { m.float("albedo_color").unwrap_or([1.0; 4]) } else { [1.0; 4] };
+                let albedo_color = m.float("albedo_color").unwrap_or([1.0; 4]);
                 // the template's blend_mode -> the sky lane's Reach blend enum (0 opaque, 1
                 // additive, 2 multiply, 3 double multiply, 4 alpha); an alpha test = alpha
                 let blend: u8 = match m.blend() {
@@ -1224,11 +1447,13 @@ fn build_sky(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &MeshR
                 let detail2 = m.param("detail_map2").and_then(|b| tc.texture(b));
                 let detail3 = m.param("detail_map3").and_then(|b| tc.texture(b));
                 // self illumination: the template's `self_illum_map` sampler through the lane's
-                // simple mode (gain 1: the authored colour/intensity constants are stripped)
+                // simple mode, x the authored colour x intensity
+                let sic = m.float("self_illum_color").unwrap_or([1.0; 4]);
+                let sii = m.float("self_illum_intensity").map_or(1.0, |v| v[0]);
                 let si = m.param("self_illum_map").and_then(|b| tc.texture(b));
                 let si_mode = if si.is_some() { 1.0 } else { 0.0 };
                 let si_detail = m.param("self_illum_detail_map").and_then(|b| tc.texture(b));
-                let gain = if si.is_some() { [1.0, 1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
+                let gain = if si.is_some() { [sic[0] * sii, sic[1] * sii, sic[2] * sii, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
                 // THE AUTHORED LAYER UV XFORMS. These were all pinned to (1,1,0,0), so a cloud
                 // sheet authored at 8x8 drew one stretched tile; the sky pass takes one xform per
                 // sampler through the parameters below (its VS names them base/detail/detail2/
@@ -1260,7 +1485,7 @@ fn build_sky(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &MeshR
                     None, None,
                     [r[2][0], r[2][1], r[3][0], r[3][1]] /* scroll_c: detail2 / detail3 rates */,
                     xf("detail_map3") /* -> detail3_xf */, detail3.as_ref(), None, [0.0; 4],
-                    [opt, si_mode, blend as f32, 0.0], None);
+                    [opt, si_mode, blend as f32, st.sky_fog.lane(c, m.fog)], None);
                 gm.set_blend_mode(blend);
                 gm.set_centroid([-(out.len() as f32), 0.0, 0.0]);
                 out.push(gm);
@@ -1287,7 +1512,7 @@ fn build_objects(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &M
     for p in &placements {
         // #h3-scenario the base map's own variant-registered objects are editor objects (selectable,
         // deletable, movable: scenario.rs), so the static scenery must not draw them as well
-        if editor_owns_scenario && super::scenario::editor_owns(c, p.class, p.palette_tag) {
+        if editor_owns_scenario && (super::scenario::editor_owns(c, p.class, p.palette_tag) || super::scenario::is_fixed(c, p.class, p.palette_tag, p.flags)) {
             editor_owned += 1;
             continue;
         }
@@ -1306,7 +1531,7 @@ fn build_objects(c: &H3Cache, device: &wgpu::Device, queue: &wgpu::Queue, mr: &M
             None => groups.push((p.palette_tag, vec![m])),
         }
     }
-    let (placed, skipped, models) = draw_object_groups(c, &groups, device, queue, mr, tc, st, color, field, emit, &mut skips, objdiag);
+    let (placed, skipped, models) = draw_object_groups(c, &groups, mr, tc, st, color, field, emit, &mut skips, objdiag);
     st.objects_placed += placed;
     st.objects_skipped += skipped;
     log(format!("h3 objects: {} placements -> {} placed over {models} models ({} distinct palette tags), {} skipped {:?}, {editor_owned} left to the editor (variant slots)",
@@ -1333,7 +1558,7 @@ fn build_variant_objects(c: &H3Cache, v: &super::mvar::H3Variant, device: &wgpu:
     }
     let mut skips: HashMap<&'static str, usize> = HashMap::new();
     if unresolved > 0 { skips.insert("no quota tag", unresolved); }
-    let (placed, skipped, models) = draw_object_groups(c, &groups, device, queue, mr, tc, st, color, field, emit, &mut skips, objdiag);
+    let (placed, skipped, models) = draw_object_groups(c, &groups, mr, tc, st, color, field, emit, &mut skips, objdiag);
     st.variant_placed += placed;
     st.variant_skipped += skipped + unresolved;
     log(format!("h3 variant '{}': {} placed slots -> {} placed over {models} models ({} distinct tags), {} skipped {:?}",
@@ -1343,7 +1568,7 @@ fn build_variant_objects(c: &H3Cache, v: &super::mvar::H3Variant, device: &wgpu:
 /// Draw (object definition tag, placement matrices) groups: one model decode + one draw per
 /// part carrying every matrix. Returns (objects placed, objects skipped, models drawn); the
 /// skip reasons accumulate in `skips`.
-fn draw_object_groups(c: &H3Cache, groups: &[(usize, Vec<Mat4>)], device: &wgpu::Device, queue: &wgpu::Queue, mr: &MeshRenderer, tc: &mut TexCtx,
+fn draw_object_groups(c: &H3Cache, groups: &[(usize, Vec<Mat4>)], mr: &MeshRenderer, tc: &mut TexCtx,
     st: &mut H3Stats, color: [f32; 4], field: &super::objlight::H3LightField, emit: &mut dyn FnMut(Lane, Vec<GpuMesh>), skips: &mut HashMap<&'static str, usize>, objdiag: bool) -> (usize, usize, usize) {
     let mut lanes = LaneBatches::default();
     let (mut placed, mut skipped, mut models) = (0usize, 0usize, 0usize);
@@ -1397,18 +1622,11 @@ fn draw_object_groups(c: &H3Cache, groups: &[(usize, Vec<Mat4>)], device: &wgpu:
                 let e = (s + part.index_count as usize).min(dm.indices.len());
                 if e < s + 3 { continue; }
                 let render_tag = usize::try_from(part.material).ok().and_then(|k| model.materials.get(k).copied().flatten());
-                let mut tex = None;
-                if !tc.notex {
-                    let base = render_tag.and_then(|rt| tc.material(rt).base);
-                    if let Some(bt) = base { tex = tc.texture(bt); }
-                    match tex { Some(_) => st.tex_ok += 1, None => { st.flat += 1; if base.is_some() { st.tex_fail += 1; } } }
-                } else { st.flat += 1; }
-                let lane = tc.lane_for(render_tag, tex.is_some());
+                let Some((lane, gm, textured)) = upload_object_draw(mr, tc, render_tag, &verts, &dm.indices[s..e], mats, &probes, color) else { continue };
+                if textured { st.tex_ok += 1 } else { st.flat += 1 }
                 st.draws += 1;
                 st.tris += (e - s) / 3 * mats.len();
-                let tex = tex.or_else(|| (!tc.notex).then(|| tc.grey.clone()));
-                // the engine object lane (probe SH + cook-torrance + env), not the flat BSP one
-                lanes.push(lane, upload_object_part(mr, device, queue, tc, render_tag, &verts, &dm.indices[s..e], mats, tex.as_ref(), &probes, color));
+                lanes.push(lane, gm);
                 drawn += 1;
             }
         }

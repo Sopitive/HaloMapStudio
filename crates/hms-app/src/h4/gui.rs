@@ -77,7 +77,8 @@ impl crate::App {
         // last-opened / project variant queued for the startup map, when it is a Halo 4 file -
         // the Reach load-complete tick never runs for a Halo 4 map).
         let variant = self.h4_pending_mvar.take()
-            .or_else(|| self.autoload_variant.take_if(|p| super::mvar::is_h4_variant(p)));
+            .or_else(|| self.autoload_variant.take_if(|p| super::mvar::is_h4_variant(p)
+                && crate::mapcat::variant_is_for_map(super::mvar::map_id_of_cache(std::path::Path::new(&map_path)), super::mvar::parse_h4_variant(p).ok().map(|v| v.map_id))));
         // the variant becomes the OPEN variant (File > Save / `save as` write it
         // back through `h4_save_variant_to`); its header strings feed the Variant Info panel.
         self.current_variant_path = variant.clone();

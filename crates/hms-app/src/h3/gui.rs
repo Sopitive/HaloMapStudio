@@ -39,6 +39,13 @@ pub struct H3Load {
     t0: std::time::Instant,
 }
 
+/// The last-opened variant may ride on a load of `map_path` only when it is a Halo 3 variant of
+/// that very map; otherwise the map opens without it.
+fn remembered_variant_fits(map_path: &str, variant: &std::path::Path) -> bool {
+    super::mvar::is_h3_variant(variant)
+        && crate::mapcat::variant_is_for_map(crate::mapcat::read_map_id(std::path::Path::new(map_path)), super::mvar::parse_h3_variant(variant).ok().map(|v| v.map_id))
+}
+
 impl crate::App {
     /// Abort a running Halo 3 load (no-op when none) and drop the "Halo 3 map loaded" flag.
     /// Called by every `load_map` (next to `h4_reset`), so switching games never leaves a
@@ -65,7 +72,7 @@ impl crate::App {
         // cannot ride on a Halo 3 map. It becomes the open variant for the Variant Info panel
         // only - File > Save stays off (read-only).
         let variant = self.h3_pending_mvar.take()
-            .or_else(|| self.autoload_variant.take_if(|p| super::mvar::is_h3_variant(p)));
+            .or_else(|| self.autoload_variant.take_if(|p| remembered_variant_fits(&map_path, p)));
         self.autoload_variant = None;
         self.current_variant_path = variant.clone();
         self.new_variant_template = None;
@@ -89,12 +96,8 @@ impl crate::App {
         self.renderer.set_sky_meshes(Vec::new());
         self.renderer.set_particle_meshes(Vec::new());
         self.renderer.set_overlay_lines(&self.render_state.device, &[]);
-        // the fixed Halo 3 exposure (scene.rs: the bake gain is solved against it). The
-        // interactive meter computes `base * clamp(key / metered, lo, hi)` (`exposure_params`),
-        // so a unit band [1, 1] pins the GUI to the same fixed exposure as the headless shot.
-        self.renderer.set_exposure(&queue, super::scene::fixed_exposure());
-        self.renderer.set_exposure_band_abs(&queue, super::scene::fixed_exposure(), 1.0, 1.0);
-        self.renderer.set_h4_filmic(&queue, None);
+        // neutral until the map's own camera fx arrive with the finished load
+        super::lighting::apply_post(&mut self.renderer, &queue, None);
         self.renderer.set_sun_dir(placeholder_sun_dir());
         self.renderer.set_h4_shadow(None, None);
         self.load_t0 = std::time::Instant::now();
@@ -167,13 +170,13 @@ impl crate::App {
                 self.renderer.set_sun_dir(placeholder_sun_dir());
                 self.renderer.set_scene_tints([1.0; 3], [1.0; 3]);
                 let q = self.render_state.queue.clone();
-                self.renderer.set_exposure(&q, stats.expo);
-                self.renderer.set_exposure_band_abs(&q, stats.expo, 1.0, 1.0);
                 // #h3-tone  Halo 3's own tone curve (1.5c - 0.5c^3, read out of halo3.dll's
                 // copy_accumulation_target) plus the map's authored cfxs. The headless path
                 // (h3/render.rs) already did this; without it here the GUI -- which is what the
                 // user actually looks at -- kept rendering Halo 3 through Reach's bare sqrt.
-                super::lighting::apply_post(&self.renderer, &q, stats.camera_fx.as_ref());
+                super::lighting::apply_post(&mut self.renderer, &q, stats.camera_fx.as_ref());
+                self.h3_cfxs = stats.camera_fx.clone();
+                self.ll_seeded = false; // the Lighting panel re-reads this map's own values
                 // the map's atmosphere fog (lighting.rs), else the neutral default pushed at load #h3-fog
                 if let Some(f) = stats.fog { self.renderer.set_fog(&q, &f); }
                 let (fmin, fmax) = stats.frame_bounds();
@@ -267,5 +270,36 @@ impl crate::App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Restarting after opening a plain map used to hand the previous map's variant to the loader,
+    /// which refused the map. The remembered variant rides only on its own map.
+    #[test]
+    fn a_remembered_variant_rides_only_on_its_own_map() {
+        let Some(dir) = super::super::cache::maps_dir() else { return };
+        let (own, other) = (dir.join("guardian.map"), dir.join("sandbox.map"));
+        if !own.is_file() || !other.is_file() { return; }
+        let id = crate::mapcat::read_map_id(&own);
+        let Some(v) = super::super::mvar::shipped_variants().into_iter().find(|p| super::super::mvar::parse_h3_variant(p).map_or(false, |v| Some(v.map_id) == id)) else { return };
+        let (own, other) = (own.to_string_lossy().into_owned(), other.to_string_lossy().into_owned());
+        // the failure being avoided is real, and the matching pair does load
+        let e = load_map_with_variant(&other, Some(&v)).err().expect("the loader refuses another map's variant");
+        assert!(e.to_string().contains("is not this map's"), "{e}");
+        assert!(load_map_with_variant(&own, Some(&v)).is_ok());
+        assert!(remembered_variant_fits(&own, &v));
+        assert!(!remembered_variant_fits(&other, &v));
+        assert!(!remembered_variant_fits(&own, std::path::Path::new(&own)), "not a variant at all");
+    }
+
+    #[test]
+    fn unreadable_ids_are_treated_as_the_loaders_treat_them() {
+        use crate::mapcat::variant_is_for_map as fits;
+        assert!(fits(Some(730), Some(730)) && fits(None, Some(730)));
+        assert!(!fits(Some(730), Some(320)) && !fits(Some(730), None) && !fits(None, None));
     }
 }

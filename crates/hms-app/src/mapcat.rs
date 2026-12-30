@@ -278,6 +278,14 @@ pub fn load_last_variant() -> Option<String> {
     }
 }
 
+/// Whether a remembered variant goes with the map being opened. The last map and the last variant
+/// are stored separately, so opening a plain map after a variant leaves a pair that does not match,
+/// and the Halo 3 / Halo 4 loaders refuse the whole map over it. A map with no readable id cannot
+/// be checked and is let through, as the loaders do.
+pub fn variant_is_for_map(map_id: Option<u32>, variant_map_id: Option<u32>) -> bool {
+    match (map_id, variant_map_id) { (Some(m), Some(v)) => m == v, (None, Some(_)) => true, (_, None) => false }
+}
+
 /// Remember the last opened .mvar variant so it can be auto-loaded next launch.
 pub fn save_last_variant(path: &str) {
     if let Some(dir) = settings_dir() {

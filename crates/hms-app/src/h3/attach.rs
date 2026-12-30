@@ -56,6 +56,9 @@ pub const VSTATE_PROBABILITY: usize = 0x1C;
 /// `model_state_enum`: the five damage states, shared with Reach / Halo 4.
 pub const DAMAGE_STATES: [&str; 5] = ["default", "minor", "medium", "major", "destroyed"];
 
+/// `obje` attachments (sounds, effects, lights): the tag reference first, then the marker at 0x10.
+pub const OFF_ATTACHMENTS: usize = 0xBC;
+pub const ATTACHMENT_ELEM: usize = 0x20;
 pub const OFF_VARIANT_OBJECTS: usize = 0x20;
 pub const VARIANT_OBJECT_ELEM: usize = 0x1C;
 pub const OFF_MODE_NODES: usize = 0x30;

@@ -412,6 +412,16 @@ impl GpuMesh {
         for r in self.inst_raw.iter_mut() { r.spec_rgb = spec_rgb; r.fres_rgb = fres_rgb; r.obj_probe0 = probe0; r.obj_probe1 = probe1; }
         queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.inst_raw));
     }
+    /// The Halo 3 STRUCTURE lanes `upload_mesh` has no parameters for (mesh.rs `h3_bsp_shade`):
+    /// specular tint + roughness, fresnel colour + albedo blend, the two extra colours, the packed
+    /// bump_detail_map xform + coefficient, and the material model.
+    pub fn set_h3_bsp_lanes(&mut self, queue: &wgpu::Queue, spec: [f32; 4], fres: [f32; 4], c2: [f32; 4], c3: [f32; 4], bump_detail: [u32; 4], model: f32) {
+        if self.inst_raw.is_empty() { return; }
+        for r in self.inst_raw.iter_mut() {
+            r.spec_rgb = spec; r.fres_rgb = fres; r.obj_probe0 = c2; r.obj_probe1 = c3; r.obj_light = bump_detail; r.dcoef = model;
+        }
+        queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.inst_raw));
+    }
     /// Set the material's specular_tint / fresnel_color COLOURS on every instance.
     pub fn set_spec_tints(&mut self, queue: &wgpu::Queue, spec: [f32; 4], fres: [f32; 4]) {
         if self.inst_raw.is_empty() { return; }
@@ -4351,28 +4361,29 @@ fn fog_band(dist: f32, vtop: f32, vbot: f32, vdiff: f32, fh: f32, fbase: f32, ft
 //   atm4 = (beta_m_angular, mie_height_scale)           atm5 = (beta_p_angular x (1-g2), rayleigh_height_scale)
 //   atm6 = (sun_direction, 2g)
 const K_LOG2_E: f32 = 1.4426950;
-fn h3_fog(shaded: vec3<f32>, wp: vec3<f32>, cp: vec3<f32>) -> vec3<f32> {
-    let dist_bias = fog.atm0.w;
-    let sun_norm = fog.atm1.xyz;
-    let max_thick = fog.atm1.w;
+struct H3Atm { a0: vec4<f32>, a1: vec4<f32>, a2: vec4<f32>, a3: vec4<f32>, a4: vec4<f32>, a5: vec4<f32>, a6: vec4<f32> };
+fn h3_fog_with(a: H3Atm, shaded: vec3<f32>, wp: vec3<f32>, cp: vec3<f32>) -> vec3<f32> {
+    let dist_bias = a.a0.w;
+    let sun_norm = a.a1.xyz;
+    let max_thick = a.a1.w;
     if (max_thick < 0.0) { return shaded; }   // engine disable sentinel (atmosphere_fx.hlsl:21)
     var view_vector = cp - wp;
     var dist = length(view_vector);
     if (dist < 1e-6) { return shaded; }
     view_vector = view_vector / dist;
-    let c_theta = -dot(view_vector, fog.atm6.xyz);
+    let c_theta = -dot(view_vector, a.a6.xyz);
 
     dist = max(dist + dist_bias, 0.0);
     dist = min(dist, max_thick);
 
-    let ref_h = fog.atm2.w;
+    let ref_h = a.a2.w;
     var view_height = max(cp.z - ref_h, 0.0);
     var scene_height = max(wp.z - ref_h, 0.0);
     let diff = view_height - scene_height;
     view_height = view_height * K_LOG2_E;
     scene_height = scene_height * K_LOG2_E;
-    let mie_h = max(fog.atm4.w, 1e-4);
-    let ray_h = max(fog.atm5.w, 1e-4);
+    let mie_h = max(a.a4.w, 1e-4);
+    let ray_h = max(a.a5.w, 1e-4);
     var dp: f32; var dm: f32;
     if (diff * diff > 0.001) {
         dp = -(exp2(-view_height / mie_h) - exp2(-scene_height / mie_h)) * dist * mie_h / diff;
@@ -4381,16 +4392,19 @@ fn h3_fog(shaded: vec3<f32>, wp: vec3<f32>, cp: vec3<f32>) -> vec3<f32> {
         dp = exp2(-view_height / mie_h) * dist;
         dm = exp2(-view_height / ray_h) * dist;
     }
-    let extinction = exp2(-(fog.atm2.xyz * dm + fog.atm3.xyz * dp));
+    let extinction = exp2(-(a.a2.xyz * dm + a.a3.xyz * dp));
 
     // Rayleigh phase x (1 + cos2) and the Mie Henyey-Greenstein lobe (its (1-g2) prefix is
     // folded into atm5.xyz on the CPU, as the engine's set_constant does).
-    let beta_m_theta = fog.atm4.xyz * (1.0 + c_theta * c_theta);
-    let g2 = fog.atm6.w;
+    let beta_m_theta = a.a4.xyz * (1.0 + c_theta * c_theta);
+    let g2 = a.a6.w;
     let heyey = max((g2 * 0.5 + 1.0) - g2 * c_theta, 1e-4);
-    let beta_p_theta = fog.atm5.xyz * pow(heyey, -1.5);
+    let beta_p_theta = a.a5.xyz * pow(heyey, -1.5);
     let inscatter = sun_norm * (beta_m_theta + beta_p_theta) * (vec3<f32>(1.0) - extinction);
     return shaded * extinction + max(inscatter, vec3<f32>(0.0));
+}
+fn h3_fog(shaded: vec3<f32>, wp: vec3<f32>, cp: vec3<f32>) -> vec3<f32> {
+    return h3_fog_with(H3Atm(fog.atm0, fog.atm1, fog.atm2, fog.atm3, fog.atm4, fog.atm5, fog.atm6), shaded, wp, cp);
 }
 
 fn apply_fog(shaded: vec3<f32>, wp: vec3<f32>, cp: vec3<f32>) -> vec3<f32> {
@@ -5032,6 +5046,294 @@ fn change_color_palette(idx: i32) -> vec3<f32> {
     }
 }
 
+struct H3Spec { specular: vec3<f32>, envmap: vec3<f32>, spec_mask: f32 };
+// The specular + environment half of a Halo 3 material, shared by the object lane (`h3_object_shade`,
+// probe from the instance) and the structure lane (`h3_bsp_shade`, probe from the lightmap): the
+// engine links the same `calc_material_*_ps` for both.
+//
+// Transcribed from the shipped pixel shaders (DXBC, zanzibar.map):
+//   1 cook_torrance      analytic exact; its area term reads two tables (cc0236 / dd0236) HMS does
+//                        not have, so the order-2 roughness fit of model 7 stands in for them
+//   2 two_lobe_phong     exact (`tl` = normal power, glancing power, fresnel steepness)
+//   7 single_lobe_phong  exact
+// `tl.w` = analytical_anti_shadow_control (1, 2): fades the analytic lobe where the probe holds
+// more than the dominant light alone, i.e. where that light does not really arrive.
+// The probe arrives with the dominant light taken out (what the diffuse law wants); the specular
+// laws read the raw bands, so it is put back.
+fn h3_material_spec(i: VOut, model: i32, n: vec3<f32>, view: vec3<f32>, albedo: vec3<f32>, albedo_a: f32, mask_tex: f32,
+    sh0: vec3<f32>, l1r: vec3<f32>, l1g: vec3<f32>, l1b: vec3<f32>, dom_dir: vec3<f32>, dom_i: vec3<f32>, tl: vec4<f32>) -> H3Spec {
+    let albedo_blend = clamp(i.fres_rgb.w, 0.0, 1.0);
+    let spec_coef = max(i.mat_spec2.x, 0.0);
+    let ana_contrib = max(i.mat_spec2.y, 0.0);
+    let area_contrib = max(i.mat_spec2.z, 0.0);
+    let env_contrib = max(i.mat_spec2.w, 0.0);
+    // specular_mask option: 0 none, 1 from_diffuse (albedo.w), 2 mult_diffuse, 3 from_texture
+    let smode = i32(round(i.fine_xform.y));
+    var spec_mask = 1.0;
+    if (smode == 1 || smode == 2) { spec_mask = albedo_a; }
+    if (smode == 3) { spec_mask = mask_tex; }
+    // diffuse_only / foliage / none link no analytical or area specular lobe at all.
+    if (model == 0 || model == 3 || model == 4) { return H3Spec(vec3<f32>(0.0), vec3<f32>(0.0), spec_mask); }
+
+    let refl = reflect(-view, n);
+    let ldr = max(dot(dom_dir, refl), 0.0);
+    let ndv = dot(n, view);
+    let raw0 = sh0 + 0.282095 * dom_i;
+    let k1 = 0.488603 * dom_dir;
+    let raw_r = l1r - k1 * dom_i.r;
+    let raw_g = l1g - k1 * dom_i.g;
+    let raw_b = l1b - k1 * dom_i.b;
+    let er = vec3<f32>(dot(refl, raw_r), dot(refl, raw_g), dot(refl, raw_b));
+
+    var roughness = clamp(i.spec_rgb.w, 0.0, 1.0);
+    let authored_tint = select(vec3<f32>(1.0), i.spec_rgb.rgb, dot(i.spec_rgb.rgb, vec3<f32>(1.0)) > 1e-4);
+    var tint = authored_tint;         // the colour over both lobes
+    var analytic = vec3<f32>(0.0);
+    var area = vec3<f32>(0.0);
+    var low_freq = vec3<f32>(0.0);    // what the reflection is scaled by
+    // order-2 area lobe fit over roughness (model 7; stands in for the model 1 tables)
+    let p1 = -0.6 * (0.512894571 - 0.140736952 * roughness - 0.00266006659 * roughness * roughness);
+
+    if (model == 2) {
+        let fb = pow(max(1.0 - max(ndv, 0.0), 1e-6), tl.z);
+        let power = mix(tl.x, tl.y, fb);
+        tint = mix(mix(i.spec_rgb.rgb, i.fres_rgb.rgb, fb), albedo, albedo_blend);
+        if (ldr > 0.0) { analytic = dom_i * (pow(ldr, power) * (power + 1.0) * 0.159154579); }
+        // the engine reads the RED constant band for all three channels here
+        area = vec3<f32>(raw0.r * 0.423142493) - 0.380523592 * er;
+        roughness = max(1.01 - 0.005 * power, 0.01);
+        low_freq = area * tint;
+    } else if (model == 7) {
+        area = max(0.282095 * raw0 + p1 * er, vec3<f32>(0.0));
+        if (ldr > 1e-4 && roughness > 0.0) {
+            let r2 = roughness * roughness;
+            let c2 = ldr * ldr;
+            analytic = dom_i * (r2 * ldr * c2 * 3.1415925 * exp(-(1.0 - c2) / (c2 * r2)));
+        }
+        low_freq = area;
+    } else {
+        let spec_albedo = albedo * albedo_blend + i.fres_rgb.rgb * (1.0 - albedo_blend);
+        let min_dot = min(dot(n, dom_dir), ndv);
+        if (min_dot > 0.0) {
+            let h = normalize(view + dom_dir);
+            let ndh = dot(n, h);
+            let vdh = dot(view, h);
+            let geom = 2.0 * ndh * min_dot / (saturate(vdh) + 0.00001);
+            // Cook-Torrance Fresnel through the index-of-refraction substitution
+            let sq = sqrt(min(spec_albedo, vec3<f32>(0.999)));
+            let ior = (vec3<f32>(1.0) + sq) / (vec3<f32>(1.0) - sq);
+            let g = sqrt(max(ior * ior + vec3<f32>(vdh * vdh - 1.0), vec3<f32>(0.0)));
+            let gpc = g + vec3<f32>(vdh);
+            let gmc = g - vec3<f32>(vdh);
+            let r = (vec3<f32>(vdh) * gpc - vec3<f32>(1.0)) / (vec3<f32>(vdh) * gmc + vec3<f32>(1.0));
+            let fres = 0.5 * (gmc * gmc / (gpc * gpc + vec3<f32>(0.00001))) * (vec3<f32>(1.0) + r * r);
+            // Beckmann distribution
+            let m = max(roughness, 0.05);
+            let m2 = m * m;
+            let ca2 = max(ndh * ndh, 1e-5);
+            let dist = exp((ca2 - 1.0) / (m2 * ca2)) / (m2 * ca2 * ca2 + 0.00001);
+            analytic = dist * saturate(geom) / (3.14159265 * ndv + 0.00001) * fres;
+            // the engine clamp to (vertex N.L + 1) keeps the lobe finite at grazing angles
+            analytic = min(analytic, vec3<f32>(dot(normalize(i.normal), dom_dir) + 1.0)) * dom_i;
+        }
+        area = spec_albedo * (0.282095 * raw0 + p1 * er * (0.65 * ldr + 0.35));
+        low_freq = area * authored_tint;
+    }
+    if (model != 7 && tl.w > 0.0) {
+        let rest = dot(l1g, l1g) + sh0.g * sh0.g;
+        let whole = dot(raw_g, raw_g) + raw0.g * raw0.g;
+        let ratio = clamp(rest / max(whole, 1e-12), 0.0, 1.0);
+        analytic *= pow(max(1.0 - ratio, 1e-6), 100.0 * tl.w);
+    }
+    let specular = spec_mask * spec_coef * tint * (analytic * ana_contrib + max(area, vec3<f32>(0.0)) * area_contrib);
+
+    // --- environment reflection (environment_mapping_fx per_pixel / dynamic) ---
+    // env mode 0 = none. env_reflection() decodes an AUTHORED cube (xctl.z) the engine way and
+    // otherwise samples the scene's captured sky cube; the roughness picks the mip.
+    let env_mode = i32(round(i.fine_xform.w));
+    let env_rough = clamp(roughness * max(i.env_ctl.w, 0.0), 0.0, 1.0);
+    var envmap = env_reflection(refl, env_rough, 0.0, i.env_ctl.rgb, i.xctl.z) * (env_contrib * spec_mask * spec_coef) * max(low_freq, vec3<f32>(0.001));
+    envmap = select(vec3<f32>(0.0), envmap, env_mode > 0 && env_contrib > 0.0);
+    return H3Spec(specular, envmap, spec_mask);
+}
+
+// ===================== HALO 3 STRUCTURE LANE (#h3-bsp) =====================
+// A lit Halo 3 BSP surface (matmodel = 50 + albedo option). Transcribed from the shipped
+// `static_per_pixel` pixel shaders (DXBC in guardian.map, e.g. 0x6B73328):
+//   * every albedo layer is sampled PER PIXEL at its own xform with its own mips. (Composing them
+//     offline onto the base map's grid read one texel in N of a detail map that tiles N x finer:
+//     the salt-and-pepper grain on sand / rock / snow.)
+//   * the lightmap is read per pixel and the engine diffuse law is evaluated at the BUMPED normal.
+//
+// Lanes: scroll.zw + [mat_spec, mat_rough] = base xform; detail_xform = detail_map; bump_detail_xform
+//   = detail_map2; mattex_xform = detail_map3 | detail_map_overlay | color_mask_map; bump_xform =
+//   bump_map; mattex = alpha_test_map; obj_light.xy (f16) = bump_detail_map, .z = its coefficient and
+//   the fresnel steepness, .w = the two phong powers; xctl.y = anti-shadow control;
+//   xctl.x = present bits [1 detail, 2 detail2, 4 third layer, 8 bump, 16 bump_detail];
+//   obj_probe0 / obj_probe1 = color_mask tints 2 / 3 (over neutral_gray) or three_channel colours b / c;
+//   si_ctl = [self_illum option, colour x intensity]; the rest as in the object lane.
+// Textures: base, emis = self_illum_map, detail, bump, bump_detail = detail_map2, bump_detail2 = the
+//   third layer, bump_detail3 = bump_detail_map, mat = specular_mask_texture, at = alpha_test_map.
+// Lightmap (lm.x = 1): lm_dm / sdm / sdm1 / sdm2 = SH bands 0..3 rgb, alpha of the first three = the
+//   dominant light intensity rgb. Without it: tint = the light at the vertex normal and, for a
+//   per-vertex-lit instance, tangent = [dominant direction, intensity / light], uv2.x = the linear
+//   band / light (h3/lightmaps.rs `vertex_lanes`), which reproduces the same law off the normal.
+struct H3Probe { sh0: vec3<f32>, l1r: vec3<f32>, l1g: vec3<f32>, l1b: vec3<f32>, dir: vec3<f32>, inten: vec3<f32> };
+fn h3_probe_diffuse(p: H3Probe, n: vec3<f32>) -> vec3<f32> {
+    let e = vec3<f32>(dot(n, p.l1r), dot(n, p.l1g), dot(n, p.l1b));
+    return max((0.886227 * p.sh0 - 1.023328 * e) * 0.31830989 + 0.281 * p.inten * max(dot(p.dir, n), 0.0), vec3<f32>(0.0));
+}
+fn h3_lightmap_probe(t0: vec4<f32>, t1: vec4<f32>, t2: vec4<f32>, t3: vec4<f32>) -> H3Probe {
+    let lumc = vec3<f32>(0.212656, 0.715158, 0.0721856);
+    var p: H3Probe;
+    p.inten = vec3<f32>(t0.a, t1.a, t2.a);
+    let d = vec3<f32>(-dot(t3.rgb, lumc), -dot(t1.rgb, lumc), dot(t2.rgb, lumc));
+    let l2 = dot(d, d);
+    p.dir = select(vec3<f32>(0.0), d / sqrt(max(l2, 1e-20)), l2 > 1e-20);
+    p.sh0 = t0.rgb - 0.282095 * p.inten;
+    let k = 0.488603 * p.dir;
+    p.l1r = vec3<f32>(t3.r, t1.r, -t2.r) + k * p.inten.r;
+    p.l1g = vec3<f32>(t3.g, t1.g, -t2.g) + k * p.inten.g;
+    p.l1b = vec3<f32>(t3.b, t1.b, -t2.b) + k * p.inten.b;
+    return p;
+}
+fn h3_vertex_probe(c: vec3<f32>, tan: vec4<f32>, lin: f32, gn: vec3<f32>) -> H3Probe {
+    var p: H3Probe;
+    let l = length(tan.xyz);
+    p.dir = select(vec3<f32>(0.0), tan.xyz / max(l, 1e-6), l > 1e-4);
+    p.inten = c * max(tan.w, 0.0);
+    let ndl = dot(p.dir, gn);
+    let k = 3.14159265 / 1.023328;
+    p.l1r = -p.dir * (lin * k * c.r);
+    p.l1g = -p.dir * (lin * k * c.g);
+    p.l1b = -p.dir * (lin * k * c.b);
+    p.sh0 = c * ((1.0 - lin * ndl - 0.281 * max(tan.w, 0.0) * max(ndl, 0.0)) * (3.14159265 / 0.886227));
+    return p;
+}
+// calc_bumpmap: z is rebuilt from the base map alone, the detail map is added to xy. The frame comes
+// from the uv derivatives (they are taken by the caller, in uniform control flow).
+fn h3_bump_normal(gn: vec3<f32>, bm: vec2<f32>, bd: vec2<f32>, on: bool, dpx: vec3<f32>, dpy: vec3<f32>, dux: vec2<f32>, duy: vec2<f32>) -> vec3<f32> {
+    let det = dux.x * duy.y - duy.x * dux.y;
+    if (!on || abs(det) < 1e-14) { return gn; }
+    let z = sqrt(max(1.0 - min(dot(bm, bm), 1.0), 0.0));
+    let xy = bm + bd;
+    let sd = sign(det);
+    let tn = (dpx * duy.y - dpy * dux.y) * sd;
+    let bn = (dpy * dux.x - dpx * duy.x) * sd;
+    let tg = tn - gn * dot(gn, tn);
+    let bg = bn - gn * dot(gn, bn);
+    let tl = length(tg); let bl = length(bg);
+    if (tl < 1e-12 || bl < 1e-12) { return gn; }
+    return normalize(tg / tl * xy.x + bg / bl * xy.y + gn * z);
+}
+fn h3_bsp_shade(i: VOut) -> vec4<f32> {
+    let bits = u32(i.xctl.x + 0.5);
+    let opt = i32(round(i.matmodel.x)) - 50;
+    let gn = normalize(i.normal);
+    let view = normalize(cam.cam_pos.xyz - i.world_pos);
+    let auv = i.uv * i.tile + vec2<f32>(i.mat_spec, i.mat_rough);
+
+    // --- albedo (albedo_fx.hlsl, the option's own law) ---
+    let bs = textureSample(base_tex, base_samp, auv);
+    let base = vec4<f32>(pow(bs.rgb, vec3<f32>(2.2)), bs.a);
+    let s1 = textureSample(detail_tex, base_samp, i.uv * i.detail_xform.xy + i.detail_xform.zw);
+    let s2 = textureSample(bump_detail_tex, base_samp, i.uv * i.bump_detail_xform.xy + i.bump_detail_xform.zw);
+    let s3 = textureSample(bump_detail2_tex, base_samp, i.uv * i.mattex_xform.xy + i.mattex_xform.zw);
+    let DM = MESH_DETAIL_MULT;
+    // an absent detail layer is neutral: x DM = 1
+    let none = vec4<f32>(vec3<f32>(1.0 / DM), 1.0);
+    let d1 = select(none, vec4<f32>(pow(s1.rgb, vec3<f32>(2.2)), s1.a), (bits & 1u) != 0u);
+    let d2 = select(none, vec4<f32>(pow(s2.rgb, vec3<f32>(2.2)), s2.a), (bits & 2u) != 0u);
+    let d3 = select(none, vec4<f32>(pow(s3.rgb, vec3<f32>(2.2)), s3.a), (bits & 4u) != 0u);
+    let tint = vec4<f32>(i.xbump.rgb, i.fine_xform.z);
+    var al: vec4<f32>;
+    switch opt {
+        case 1: { let m = mix(d1, d2, base.a); al = vec4<f32>(DM * base.rgb * m.rgb, m.a); }
+        case 5: {
+            let m = mix(mix(d1, d2, saturate(2.0 * base.a)), d3, saturate(2.0 * base.a - 1.0));
+            al = vec4<f32>(DM * base.rgb * m.rgb, m.a);
+        }
+        case 6: { let m = mix(d1, d2, base.a); al = vec4<f32>(base.rgb * (DM * DM) * m.rgb * d3.rgb, m.a * d3.a); }
+        case 7: { al = vec4<f32>(base.rgb * (DM * DM) * d1.rgb * d2.rgb, base.a * d1.a * d2.a); }
+        case 9: {
+            let a = d1.a * d2.a;
+            let mid = (base.a + 1.0) * 0.5;
+            let w = max(mid - base.a, 1e-6);
+            al = vec4<f32>(base.rgb * (DM * DM) * d1.rgb * d2.rgb, saturate(mid * saturate((a - base.a) / w) + saturate(a - mid)));
+        }
+        case 8: {
+            let cm = select(vec3<f32>(0.0), s3.rgb, (bits & 4u) != 0u);
+            let t = mix(vec4<f32>(1.0), tint, cm.r) * mix(vec4<f32>(1.0), i.obj_probe0, cm.g) * mix(vec4<f32>(1.0), i.obj_probe1, cm.b);
+            al = vec4<f32>(base.rgb * d1.rgb * DM, base.a * d1.a) * t;
+        }
+        default: { al = vec4<f32>(base.rgb * d1.rgb * DM, base.a * d1.a) * tint; }
+    }
+    let albedo = clamp(al.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // --- the bumped normal ---
+    let bm = textureSample(bump_tex, base_samp, i.uv * i.bump_xform.xy + i.bump_xform.zw).xy;   // signed maps, read raw like the engine
+    let bdx = vec4<f32>(unpack2x16float(i.obj_light.x), unpack2x16float(i.obj_light.y));
+    let bdm = textureSample(bump_detail3_tex, base_samp, i.uv * bdx.xy + bdx.zw).xy;
+    let bd = select(vec2<f32>(0.0), bdm * unpack2x16float(i.obj_light.z).x, (bits & 16u) != 0u);
+    let n = h3_bump_normal(gn, bm, bd, (bits & 8u) != 0u, dpdx(i.world_pos), dpdy(i.world_pos), dpdx(i.uv), dpdy(i.uv));
+
+    // --- the light ---
+    let t0 = textureSampleLevel(lm_dm_tex, lm_samp, i.uv2, 0.0);
+    let t1 = textureSampleLevel(lm_sdm_tex, lm_samp, i.uv2, 0.0);
+    let t2 = textureSampleLevel(lm_sdm1_tex, lm_samp, i.uv2, 0.0);
+    let t3 = textureSampleLevel(lm_sdm2_tex, lm_samp, i.uv2, 0.0);
+    var p: H3Probe;
+    if (i.lm.x > 0.5) { p = h3_lightmap_probe(t0, t1, t2, t3); } else { p = h3_vertex_probe(i.tint.rgb, i.tangent, i.uv2.x, gn); }
+    var diffuse = h3_probe_diffuse(p, n);
+    let key = normalize(light.sun_dir.xyz);
+    var vis = clamp(i.tint.a, 0.0, 1.0);   // 1 only on a BSP that has no lightmap at all
+    if (gi_on()) { diffuse = gi_irradiance(i.world_pos, n, view); vis = gi_sun_vis(i.world_pos, n, false); }
+    // the real-time shadow the editor's objects cast (see mesh_shade's `darken`)
+    let shadow = shadow_strength(i.world_pos);
+    let cf = clamp(0.65 + dot(n, key) * 5.0, 0.0, 1.0);
+    let darken = 0.55 + 0.45 * pow(1.0 - cf * (1.0 - shadow), 2.0);
+    let sun = light.sun_tint.rgb * (0.3183 * max(dot(n, key), 0.0) * shadow * vis * vis);
+    diffuse = diffuse * darken * light.dbg.z + sun + calc_simple_lights(i.world_pos, n);
+
+    // --- specular + environment ---
+    let model = i32(round(i.matmodel.y));
+    let mask_tex = textureSample(mat_tex, base_samp, auv).a;
+    let ms = h3_material_spec(i, model, n, view, albedo, al.a, mask_tex, p.sh0, p.l1r, p.l1g, p.l1b, p.dir, p.inten,
+        vec4<f32>(unpack2x16float(i.obj_light.w), unpack2x16float(i.obj_light.z).y, i.xctl.y));
+
+    // --- self illumination ---
+    let sis = textureSample(emis_tex, base_samp, auv);
+    let si_map = pow(sis.rgb, vec3<f32>(2.2));
+    var lit = albedo * select(1.0, i.fine_xform.x, i.fine_xform.x > 0.0);
+    var emis = vec3<f32>(0.0);
+    switch i32(round(i.si_ctl.x)) {
+        case 1, 5: { emis = si_map * i.si_ctl.yzw; }
+        case 2: { emis = sis.r * i.si_ctl.yzw + sis.g * i.obj_probe0.rgb + sis.b * i.obj_probe1.rgb; }
+        case 4: { emis = albedo * i.si_ctl.yzw; lit = vec3<f32>(0.0); }
+        case 7: { emis = si_map * albedo * i.si_ctl.yzw; }
+        case 8: { emis = si_map * sis.a * i.si_ctl.yzw; }
+        default: { }
+    }
+    let out = diffuse * lit + (ms.specular + ms.envmap) * darken + emis * illum_scale_now();
+    let tv = i32(light.objdbg2.x + 0.5);
+    if (tv == 1 || tv == 5) { return vec4<f32>(diffuse * lit, 1.0); }
+    if (tv == 2) { return vec4<f32>(ms.envmap, 1.0); }
+    if (tv == 3 || tv == 4) { return vec4<f32>(ms.specular, 1.0); }
+    if (tv == 7) { return vec4<f32>(emis * illum_scale_now(), 1.0); }
+    if (tv == 9) { return vec4<f32>(albedo, 1.0); }
+    // HMS_MDBG on this lane: 1 light, 4 albedo, 16 specular, 17 environment, 12 self-illum, 33 normal
+    let mdbg = __MDBG__;
+    if (mdbg > 0.5) {
+        if (mdbg < 1.5) { return vec4<f32>(diffuse, 1.0); }
+        if (mdbg > 3.5 && mdbg < 4.5) { return vec4<f32>(albedo, 1.0); }
+        if (mdbg > 11.5 && mdbg < 12.5) { return vec4<f32>(emis * illum_scale_now(), 1.0); }
+        if (mdbg > 15.5 && mdbg < 16.5) { return vec4<f32>(ms.specular, 1.0); }
+        if (mdbg > 16.5 && mdbg < 17.5) { return vec4<f32>(ms.envmap, 1.0); }
+        if (mdbg > 32.5 && mdbg < 33.5) { return vec4<f32>(n * 0.5 + 0.5, 1.0); }
+    }
+    return vec4<f32>(apply_fog(scene_grade(max(out, vec3<f32>(0.0))), i.world_pos, cam.cam_pos.xyz), 1.0);
+}
+
 // ===================== HALO 3 OBJECT MATERIAL LANE (#h3-objlight) =====================
 // Reached from mesh_shade through the `matmodel > 99.5` sentinel. A Halo 3 dynamic object
 // (weapon / vehicle / scenery / Forge piece) carries NO lightmap: the engine links its shader's
@@ -5074,7 +5376,8 @@ fn h3_object_shade(i: VOut) -> vec4<f32> {
     let auv = i.uv * i.tile + i.scroll * cam.time.x;
     let dux = dpdx(auv);
     let duy = dpdy(auv);
-    let n = normalize(i.normal);
+    let bxy = textureSample(bump_tex, base_samp, i.uv * i.bump_detail_xform.xy + i.bump_detail_xform.zw).xy;
+    let n = h3_bump_normal(normalize(i.normal), bxy, vec2<f32>(0.0), i.xctl.x > 0.5, dpdx(i.world_pos), dpdy(i.world_pos), dpdx(i.uv), dpdy(i.uv));
     let view = normalize(cam.cam_pos.xyz - i.world_pos);
 
     // --- albedo (albedo_fx `default`): base_map × detail_map × DETAIL_MULTIPLIER × albedo_color ---
@@ -5104,79 +5407,21 @@ fn h3_object_shade(i: VOut) -> vec4<f32> {
     let e = vec3<f32>(dot(n, l1r), dot(n, l1g), dot(n, l1b));
     let diffuse_radiance = max((0.886227 * sh0 - 1.023328 * e) * 0.31830989 + 0.281 * dom_i * dom_ndl, vec3<f32>(0.0));
 
-    // --- material constants ---
     let model = i32(round(i.matmodel.x - 100.0));
-    let roughness = clamp(i.spec_rgb.w, 0.02, 1.0);
-    let albedo_blend = clamp(i.fres_rgb.w, 0.0, 1.0);
-    let spec_coef = max(i.mat_spec2.x, 0.0);
-    let ana_contrib = max(i.mat_spec2.y, 0.0);
-    let area_contrib = max(i.mat_spec2.z, 0.0);
-    let env_contrib = max(i.mat_spec2.w, 0.0);
     let diffuse_coef = select(1.0, i.fine_xform.x, i.fine_xform.x > 0.0);
-    // specular_mask option: 0 none, 1 from_diffuse (albedo.w), 2 mult_diffuse, 3 from_texture
-    let smode = i32(round(i.fine_xform.y));
     let mask_tex = textureSampleGrad(mat_tex, base_samp, auv, dux, duy).a;
-    var spec_mask = 1.0;
-    if (smode == 1 || smode == 2) { spec_mask = tex.a * detail_a; }
-    if (smode == 3) { spec_mask = mask_tex; }
-    // diffuse_only / foliage / none link no analytical or area specular lobe at all.
-    let no_spec = (model == 0) || (model == 3) || (model == 4);
-
-    // --- analytic specular: calc_material_analytic_specular_cook_torrance_ps (line 234) ---
-    let spec_albedo = albedo * albedo_blend + i.fres_rgb.rgb * (1.0 - albedo_blend);
-    let ndl = dot(n, dom_dir);
-    let ndv = dot(n, view);
-    let min_dot = min(ndl, ndv);
-    var fres = spec_albedo;
-    var analytic = vec3<f32>(0.0);
-    if (min_dot > 0.0) {
-        let h = normalize(view + dom_dir);
-        let ndh = dot(n, h);
-        let vdh = dot(view, h);
-        let geom = 2.0 * ndh * min_dot / (saturate(vdh) + 0.00001);
-        // Cook-Torrance Fresnel through the index-of-refraction substitution
-        let f0 = min(spec_albedo, vec3<f32>(0.999));
-        let sq = sqrt(f0);
-        let ior = (vec3<f32>(1.0) + sq) / (vec3<f32>(1.0) - sq);
-        let g = sqrt(max(ior * ior + vec3<f32>(vdh * vdh - 1.0), vec3<f32>(0.0)));
-        let gpc = g + vec3<f32>(vdh);
-        let gmc = g - vec3<f32>(vdh);
-        let r = (vec3<f32>(vdh) * gpc - vec3<f32>(1.0)) / (vec3<f32>(vdh) * gmc + vec3<f32>(1.0));
-        fres = 0.5 * (gmc * gmc / (gpc * gpc + vec3<f32>(0.00001))) * (vec3<f32>(1.0) + r * r);
-        // Beckmann distribution
-        let m2 = roughness * roughness;
-        let ca2 = max(ndh * ndh, 1e-5);
-        let dist = exp((ca2 - 1.0) / (m2 * ca2)) / (m2 * ca2 * ca2 + 0.00001);
-        analytic = dist * saturate(geom) / (3.14159265 * ndv + 0.00001) * fres;
-        // the engine clamp to (vertex N·L + 1) keeps the lobe finite at grazing angles
-        analytic = min(analytic, vec3<f32>(dot(n, dom_dir) + 1.0)) * dom_i;
-    }
-
-    // --- area specular: the probe's radiance along the reflection direction ---
-    let refl = reflect(-view, n);
-    let er = vec3<f32>(dot(refl, l1r), dot(refl, l1g), dot(refl, l1b));
-    let sh_at_r = max((0.886227 * sh0 - 1.023328 * er) * 0.31830989, vec3<f32>(0.0));
-    let lut = textureSampleLevel(dps_lut, vmf_samp, vec3<f32>(dot(dom_dir, refl) * 0.5 + 0.5, 1.0, roughness), 0.0).r * 3.0;
-    let area_radiance = sh_at_r + lut * dom_i;
-    let sh_glossy = spec_albedo * area_radiance;
-
-    let spec_tint = select(vec3<f32>(1.0), i.spec_rgb.rgb, dot(i.spec_rgb.rgb, vec3<f32>(1.0)) > 1e-4);
-    var specular = spec_mask * spec_coef * spec_tint * (analytic * ana_contrib + max(sh_glossy, vec3<f32>(0.0)) * area_contrib);
-    specular = select(specular, vec3<f32>(0.0), no_spec);
-
-    // --- environment reflection (environment_mapping_fx per_pixel / dynamic) ---
-    // env mode 0 = none. env_reflection() decodes an AUTHORED cube (xctl.z) the engine way and
-    // otherwise samples the scene's captured sky cube; the roughness picks the mip.
+    let ms = h3_material_spec(i, model, n, view, albedo, tex.a * detail_a, mask_tex, sh0, l1r, l1g, l1b, dom_dir, dom_i, i.bump_xform);
+    let specular = ms.specular;
+    let envmap = ms.envmap;
+    let spec_mask = ms.spec_mask;
+    let spec_coef = max(i.mat_spec2.x, 0.0);
+    let roughness = clamp(i.spec_rgb.w, 0.02, 1.0);
+    let area_contrib = max(i.mat_spec2.z, 0.0);
     let env_mode = i32(round(i.fine_xform.w));
-    let env_tint = i.env_ctl.rgb;
-    let env_rough = clamp(roughness * max(i.env_ctl.w, 0.0), 0.0, 1.0);
-    let low_freq = max(sh_glossy * spec_tint, vec3<f32>(0.001));
-    var envmap = env_reflection(refl, env_rough, 0.0, env_tint, i.xctl.z) * (env_contrib * spec_mask * spec_coef) * low_freq;
-    envmap = select(vec3<f32>(0.0), envmap, env_mode > 0 && env_contrib > 0.0 && !no_spec);
 
     // --- self illumination (self_illumination_fx `simple`: map × colour × intensity) ---
     var emis = vec3<f32>(0.0);
-    if (i.si_ctl.x > 0.5) { emis = pow(textureSampleGrad(emis_tex, base_samp, auv, dux, duy).rgb, vec3<f32>(2.2)) * i.si_ctl.yzw; }
+    if (i.si_ctl.x > 0.5) { emis = pow(textureSampleGrad(emis_tex, base_samp, auv, dux, duy).rgb, vec3<f32>(2.2)) * i.si_ctl.yzw * illum_scale_now(); }
 
     var out = diffuse_radiance * albedo * diffuse_coef + specular + envmap + emis;
     // HMS_MDBG probes on this lane (40..47): 40 diffuse_radiance, 41 albedo, 42 specular,
@@ -5206,6 +5451,8 @@ fn mesh_shade(i: VOut) -> vec4<f32> {
     // Halo 3 dynamic OBJECTS (matmodel = 100 + material_model) take the H3 object lane below:
     // the engine `static_sh` probe + cook_torrance_fx specular, not Reach's baked-lightmap path.
     if (i.matmodel.x > 99.5) { return h3_object_shade(i); }
+    // Halo 3 STRUCTURE surfaces (matmodel = 50 + albedo option): per-pixel layers + lightmap.
+    if (i.matmodel.x > 49.5) { return h3_bsp_shade(i); }
     // Per-material base-map UV tile (engine base_map_xform.xy), then the animated
     // scroll: waterfalls carry a per-instance rate; everything else scroll=0. Tile
     // defaults to (1,1) so untiled surfaces are unchanged.
@@ -5986,7 +6233,9 @@ fn fs_alphatest(i: VOut) -> @location(0) vec4<f32> {
     // from the base, before albedo compose). at_tex is bound to the base view when the material
     // authors no distinct alpha_test_map. Sampled at the base tile (the alpha_test_map is the
     // base's coverage companion and shares its xform in Reach).
-    let a_at = textureSample(at_tex, base_samp, auv).a;
+    // the Halo 3 structure lane carries the alpha_test_map's own xform (mattex)
+    let h3b = i.matmodel.x > 49.5 && i.matmodel.x < 99.5;
+    let a_at = textureSample(at_tex, base_samp, select(auv, i.uv * i.mattex.xy + i.mattex.zw, h3b)).a;
     // An rmfl BSP material with alpha_test = from_albedo_alpha (si_ctl = [FOLIAGE_SI_MODE,
     // _, _, 2]) clips the engine's albedo.a = base.a × detail.a (calc_albedo_default_ps; Forge World's
     // pine binds its own branch map as detail_map, so the coverage is base.a² — clip at base.a ≥ 0.707).
@@ -6911,6 +7160,76 @@ fn fs_holo(i: VOut) -> @location(0) vec4<f32> {
         }
         let col9 = select(em_raw * i.tint.rgb, albedo * i.si_ctl.yzw, i.bump_xform.w > 9.5);
         return vec4<f32>(max(col9, vec3<f32>(0.0)) * illum_scale_now() * ext9, 1.0);
+    }
+    // #h3-glow  Lane 11: a HALO 3 additive self-illum part (hms-app h3/scene.rs `upload_glow_part`).
+    // bump_xform.z = the template's self_illumination option: 1 simple, 2 three_channel, 3 plasma,
+    // 4 from_diffuse, 5 illum_detail, 6 multilayer (halogram option 8), 7 times_diffuse,
+    // 8 simple_with_alpha_mask. The laws are self_illumination(_halogram).fx's calc_self_illumination_*_ps;
+    // the additive output is self_illum x ILLUM_SCALE with extinction-only fog.
+    // Slots: base_tex = self_illum_map | noise_map_a (tile + mattex.xy), emis_tex = self_illum_detail_map |
+    // noise_map_b (detail_xform), detail_tex = composed albedo | alpha_mask_map (mattex_xform).
+    // xctl.xy = 1 where that slot is colour (gamma) data, xctl.z = 1 for a single-channel mask.
+    // spec_rgb = edge-fade edge tint + power, fres_rgb = centre tint + flag.
+    if (i.bump_xform.w > 10.5 && i.bump_xform.w < 11.5) {
+        let opt = i.bump_xform.z;
+        // t + 37 s: a plasma's two noise maps are often the SAME bitmap at the same xform and only
+        // their scroll sets them apart, so they coincide (|a - b| = 0, full white) at t = 0
+        let ts = t + 37.0;
+        let ga = i.uv * i.tile + i.mattex.xy + fract(i.scroll * ts);
+        let a_r = textureSample(base_tex, base_samp, ga);
+        let b_r = textureSample(emis_tex, base_samp, i.uv * i.detail_xform.xy + i.detail_xform.zw + fract(i.bump_xform.xy * ts));
+        let c_r = textureSample(detail_tex, base_samp, i.uv * i.mattex_xform.xy + i.mattex_xform.zw);
+        let a = select(a_r.rgb, pow(a_r.rgb, vec3<f32>(2.2)), i.xctl.x > 0.5);
+        let b = select(b_r.rgb, pow(b_r.rgb, vec3<f32>(2.2)), i.xctl.y > 0.5);
+        let alb = pow(c_r.rgb, vec3<f32>(2.2));
+        var g = a * i.mat_spec2.rgb * i.mat_spec2.w;                       // 1 simple
+        if (opt > 1.5 && opt < 2.5) {
+            g = (a.r * i.mat_spec2.rgb + a.g * i.env_ctl.rgb + a.b * i.si_ctl.rgb) * i.fine_xform.x;
+        } else if (opt > 2.5 && opt < 3.5) {
+            let diff = max(0.0, 1.0 - abs(a.r - b.r));
+            let sharp = pow(diff, max(i.env_ctl.w, 0.0));
+            let medium = pow(diff, max(i.mat_spec2.w, 0.0));
+            let wide = pow(diff, max(i.si_ctl.w, 0.0));
+            g = (i.mat_spec2.rgb * (medium - sharp) + i.env_ctl.rgb * sharp + i.si_ctl.rgb * (wide - medium)) * select(c_r.a, c_r.r, i.xctl.z > 0.5) * i.fine_xform.x;
+        } else if (opt > 3.5 && opt < 4.5) {
+            g = alb * i.mat_spec2.rgb * i.mat_spec2.w;
+        } else if (opt > 4.5 && opt < 5.5) {
+            g = a * b * 4.59479 * i.mat_spec2.rgb * i.mat_spec2.w;
+        } else if (opt > 5.5 && opt < 6.5) {
+            let n_l = clamp(i32(i.xbump.x + 0.5), 1, 4) * 4;
+            let det = ml_dux.x * ml_duy.y - ml_duy.x * ml_dux.y;
+            var vts = vec2<f32>(0.0);
+            if (abs(det) > 1e-12) {
+                let tng = normalize((ml_dpx * ml_duy.y - ml_dpy * ml_dux.y) / det);
+                let bit = normalize((ml_dpy * ml_dux.x - ml_dpx * ml_duy.x) / det);
+                vts = vec2<f32>(dot(v, tng), dot(v, bit));
+            }
+            let off = vts * i.tile * vec2<f32>(i.fine_xform.z, 1.0) * i.fine_xform.x / f32(n_l);
+            let gdx = dpdx(ga);
+            let gdy = dpdy(ga);
+            var uvl = ga;
+            var acc = vec3<f32>(0.0);
+            var w = 1.0;
+            for (var k = 0; k < 16; k = k + 1) {
+                if (k >= n_l) { break; }
+                let s = textureSampleGrad(base_tex, base_samp, uvl, gdx, gdy).rgb;
+                acc = acc + w * select(s, pow(s, vec3<f32>(2.2)), i.xctl.x > 0.5);
+                uvl = uvl - off;
+                w = w * i.fine_xform.w;
+            }
+            g = pow(max(acc / f32(n_l), vec3<f32>(0.0)), vec3<f32>(max(i.fine_xform.y, 1e-3))) * i.mat_spec2.rgb * i.mat_spec2.w;
+        } else if (opt > 6.5 && opt < 7.5) {
+            let k = max(a.g * 10.0 - 9.0, 0.0);
+            g = (vec3<f32>(k) + (1.0 - k) * alb) * i.mat_spec2.rgb * i.mat_spec2.w * a;
+        } else if (opt > 7.5) {
+            g = g * a_r.a;
+        }
+        if (i.fres_rgb.w > 0.5) {
+            g = g * mix(i.spec_rgb.rgb, i.fres_rgb.rgb, pow(abs(dot(n, v)), max(i.spec_rgb.w, 0.0)));
+        }
+        let insc11 = apply_fog(vec3<f32>(0.0), i.world_pos, cam.cam_pos.xyz);
+        let ext11 = apply_fog(vec3<f32>(1.0), i.world_pos, cam.cam_pos.xyz) - insc11;
+        return vec4<f32>(max(g, vec3<f32>(0.0)) * illum_scale_now() * ext11, 1.0);
     }
     let rad = select(clamp(1.0 - length(i.uv - vec2<f32>(0.5, 0.5)) * 2.0, 0.0, 1.0), 1.0, is_ff || is_static);
     let puls = select(pulse, 0.85 + 0.15 * sin(t * 2.0 + i.world_pos.x * 0.5 + i.world_pos.y * 0.5), is_ff);
@@ -8612,6 +8931,52 @@ fn illum_scale_now() -> f32 {
     let e = log2(max(gain, 1e-6) / max(light.expo.y * 10.0, 1e-4));
     return exp2((1.0 - light.expo2.w) * (light.expo2.z - e));
 }
+struct Fog { atm0: vec4<f32>, atm1: vec4<f32>, atm2: vec4<f32>, atm3: vec4<f32>, atm4: vec4<f32>, atm5: vec4<f32>, atm6: vec4<f32>, ext: array<vec4<f32>, 34> };
+@group(0) @binding(1) var<uniform> fog: Fog;
+// The Halo 3 atmosphere (copy of the mesh module's `h3_fog_with`, pinned by `sky_fog_is_the_mesh_fog`).
+const K_LOG2_E: f32 = 1.4426950;
+struct H3Atm { a0: vec4<f32>, a1: vec4<f32>, a2: vec4<f32>, a3: vec4<f32>, a4: vec4<f32>, a5: vec4<f32>, a6: vec4<f32> };
+fn h3_fog_with(a: H3Atm, shaded: vec3<f32>, wp: vec3<f32>, cp: vec3<f32>) -> vec3<f32> {
+    let dist_bias = a.a0.w;
+    let sun_norm = a.a1.xyz;
+    let max_thick = a.a1.w;
+    if (max_thick < 0.0) { return shaded; }   // engine disable sentinel (atmosphere_fx.hlsl:21)
+    var view_vector = cp - wp;
+    var dist = length(view_vector);
+    if (dist < 1e-6) { return shaded; }
+    view_vector = view_vector / dist;
+    let c_theta = -dot(view_vector, a.a6.xyz);
+
+    dist = max(dist + dist_bias, 0.0);
+    dist = min(dist, max_thick);
+
+    let ref_h = a.a2.w;
+    var view_height = max(cp.z - ref_h, 0.0);
+    var scene_height = max(wp.z - ref_h, 0.0);
+    let diff = view_height - scene_height;
+    view_height = view_height * K_LOG2_E;
+    scene_height = scene_height * K_LOG2_E;
+    let mie_h = max(a.a4.w, 1e-4);
+    let ray_h = max(a.a5.w, 1e-4);
+    var dp: f32; var dm: f32;
+    if (diff * diff > 0.001) {
+        dp = -(exp2(-view_height / mie_h) - exp2(-scene_height / mie_h)) * dist * mie_h / diff;
+        dm = -(exp2(-view_height / ray_h) - exp2(-scene_height / ray_h)) * dist * ray_h / diff;
+    } else {
+        dp = exp2(-view_height / mie_h) * dist;
+        dm = exp2(-view_height / ray_h) * dist;
+    }
+    let extinction = exp2(-(a.a2.xyz * dm + a.a3.xyz * dp));
+
+    // Rayleigh phase x (1 + cos2) and the Mie Henyey-Greenstein lobe (its (1-g2) prefix is
+    // folded into atm5.xyz on the CPU, as the engine's set_constant does).
+    let beta_m_theta = a.a4.xyz * (1.0 + c_theta * c_theta);
+    let g2 = a.a6.w;
+    let heyey = max((g2 * 0.5 + 1.0) - g2 * c_theta, 1e-4);
+    let beta_p_theta = a.a5.xyz * pow(heyey, -1.5);
+    let inscatter = sun_norm * (beta_m_theta + beta_p_theta) * (vec3<f32>(1.0) - extinction);
+    return shaded * extinction + max(inscatter, vec3<f32>(0.0));
+}
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 @group(1) @binding(2) var si_tex: texture_2d<f32>;
@@ -8654,6 +9019,7 @@ struct VOut {
     @location(8) @interpolate(flat) sid_xf: vec4<f32>,
     @location(9) @interpolate(flat) albedo_color: vec4<f32>,
     @location(10) @interpolate(flat) ctl: vec4<f32>,
+    @location(11) world_pos: vec3<f32>,
 };
 
 // TranslationX/Y overlay: xform.zw advances at rate (uv/s) — the engine animates only .zw.
@@ -8669,6 +9035,7 @@ fn vs(v: VIn) -> VOut {
     // Camera-follow: the dome is authored origin-centred; translate by the eye so it stays
     // fixed relative to the viewer.
     o.clip = cam.view_proj * vec4<f32>(local.xyz + cam.cam_pos.xyz, 1.0);
+    o.world_pos = local.xyz + cam.cam_pos.xyz;
     o.uv = v.uv;
     o.vcolor = v.vcolor;
     let t = cam.time.x;
@@ -8750,6 +9117,21 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Si × ILLUM_SCALE (g_alt_exposure.r, per frame from the exposure meter)
     var rgb = max(vec3<f32>(0.0), i.vcolor.rgb * albedo.rgb + si * illum_scale_now());
     if (blend == 3) { rgb = rgb * 2.0; }   // double_multiply: BLEND_MULTIPLICATIVE 2.0
+    // Halo 3 (a3.w = 2): the engine's vertex shaders put the atmosphere on every mesh, the sky model
+    // included - Valhalla's dome is authored near-black with stars and gets its daylight here. Each
+    // material picks the setting (render method +0x34 / +0x38): ctl.w = 0 the scene's, -1 none,
+    // -(2 + k) the k-th extra one (fog.ext, seven vec4s each). An additive layer is only dimmed (its
+    // inscatter is the dome's behind it); multiplies skip it.
+    var atm = H3Atm(fog.atm0, fog.atm1, fog.atm2, fog.atm3, fog.atm4, fog.atm5, fog.atm6);
+    if (i.ctl.w < -1.5) {
+        let k = u32(clamp(-i.ctl.w - 1.5, 0.0, 3.0)) * 7u;
+        atm = H3Atm(fog.ext[k], fog.ext[k + 1u], fog.ext[k + 2u], fog.ext[k + 3u], fog.ext[k + 4u], fog.ext[k + 5u], fog.ext[k + 6u]);
+    }
+    if (atm.a3.w > 1.5 && (i.ctl.w > -0.5 || i.ctl.w < -1.5) && blend != 2 && blend != 3 && blend != 9) {
+        let lit = h3_fog_with(atm, rgb, i.world_pos, cam.cam_pos.xyz);
+        let additive = blend == 1 || blend == 5 || blend == 7;
+        rgb = select(lit, lit - h3_fog_with(atm, vec3<f32>(0.0), i.world_pos, cam.cam_pos.xyz), additive);
+    }
     var alpha = 1.0;                       // opaque (velocity alpha in-engine) / multiply 1.0
     if (blend == 1 || blend == 5 || blend == 7) { alpha = 0.0; }          // additive
     if (blend == 4 || blend == 6 || blend == 8) { alpha = albedo.a; }     // alpha_blend / premul
@@ -8986,6 +9368,23 @@ fn t_lightmap_tint(uv2: vec2<f32>, n: vec3<f32>, hdr: f32, k: f32) -> BakeLobes 
     return BakeLobes(vec4<f32>(tint, vis), fill);
 }
 
+// Halo 3 `static_per_pixel` diffuse (ravi_order_2_with_dominant_light) at the bumped normal; the
+// same law and packing as mesh.rs `h3_lightmap_probe` + `h3_probe_diffuse`.
+fn t_h3_lightmap(uv2: vec2<f32>, n: vec3<f32>) -> vec3<f32> {
+    let t0 = textureSampleLevel(tlm_dm, tlm_samp, uv2, 0.0);
+    let t1 = textureSampleLevel(tlm_sdm, tlm_samp, uv2, 0.0);
+    let t2 = textureSampleLevel(tlm_sdm1, tlm_samp, uv2, 0.0);
+    let t3 = textureSampleLevel(tlm_sdm2, tlm_samp, uv2, 0.0);
+    let lumc = vec3<f32>(0.212656, 0.715158, 0.0721856);
+    let inten = vec3<f32>(t0.a, t1.a, t2.a);
+    let d = vec3<f32>(-dot(t3.rgb, lumc), -dot(t1.rgb, lumc), dot(t2.rgb, lumc));
+    let l2 = dot(d, d);
+    let dir = select(vec3<f32>(0.0), d / sqrt(max(l2, 1e-20)), l2 > 1e-20);
+    let nd = dot(n, dir);
+    let e = n.x * t3.rgb + n.y * t1.rgb - n.z * t2.rgb + 0.488603 * nd * inten;
+    return max((0.886227 * (t0.rgb - 0.282095 * inten) - 1.023328 * e) * 0.31830989 + 0.281 * inten * max(nd, 0.0), vec3<f32>(0.0));
+}
+
 @group(1) @binding(7) var detail0: texture_2d<f32>;
 @group(1) @binding(8) var detail1: texture_2d<f32>;
 @group(1) @binding(9) var detail2: texture_2d<f32>;
@@ -9210,7 +9609,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Baked lightmap = per-pixel dual-VMF atlas decode (with the bump-perturbed
     // normal, like mesh_shade) when this terrain mesh is atlas-lit; else the per-vertex i.vcolor.
     var bake = i.vcolor;
-    if (i.lm.x > 0.5) { bake = t_lightmap_tint(i.uv2, n, i.lm.y, i.lm.z).total; }
+    if (i.lm.x > 0.5) {
+        // lm.w = 3: the Halo 3 SH atlas (see h3_bsp_shade), else the Reach DM / SDM one
+        if (i.lm.w > 2.5) { bake = vec4<f32>(t_h3_lightmap(i.uv2, n), 0.0); }
+        else { bake = t_lightmap_tint(i.uv2, n, i.lm.y, i.lm.z).total; }
+    }
     if (gi_on()) { bake = vec4<f32>(gi_irradiance(i.world_pos, n, normalize(cam.cam_pos.xyz - i.world_pos)), gi_sun_vis(i.world_pos, n, false)); }
     let sun_dir = normalize(light.sun_dir.xyz);
     let ndl = max(dot(n, sun_dir), 0.0);

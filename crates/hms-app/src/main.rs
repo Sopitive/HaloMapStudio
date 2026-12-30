@@ -2383,6 +2383,8 @@ struct EditSnapshot {
     /// backs out "I drew a circle in the wrong place" exactly like any other mistake.
     shapes: Vec<construct::Shape>,
     sel_shape: Option<usize>,
+    /// Halo 3 run-time limits per palette item. #h3-limits
+    h3_limits: h3::limits::LimitMap,
     /// #4: the imported models' POSES (pos, fwd, up, scale), parallel to `App::imports`, so
     /// Ctrl+Z backs out a move/rotate of an imported model like any other transform. Only the
     /// poses — the triangle soups are megabytes and never change, so cloning them 64 deep would
@@ -2467,6 +2469,11 @@ struct ObjMeta {
     placement: u8,
     /// Halo 3 only: the record's 10-bit game-engine mask (0x3FF = every gametype engine); 0 elsewhere.
     h3_engine: u16,
+    /// Halo 3 only: the map object this one is attached to (h3/link.rs). Per-object identity, like
+    /// `spawn_rel`: a batch edit never copies it.
+    h3_link: Option<h3::link::H3Link>,
+    /// Halo 3 only: the user detached it, so the save clears the record's link.
+    h3_unlinked: bool,
     boundary_shape: u8,
     boundary: [u16; 4],
     weapon_clips: u8,
@@ -2850,6 +2857,8 @@ struct App {
     /// (read-only viewing: no editor scene). #h3
     h3_load: Option<h3::gui::H3Load>,
     h3_active: bool,
+    /// The open Halo 3 map's camera fx (Lighting panel: "Reset all").
+    h3_cfxs: Option<h3::lighting::H3CameraFx>,
     /// A Halo 4 map is the loaded map (the Reach cache is closed, so `has_cache()` gates the
     /// Reach-only paths off and `objscene()` dispatches to `h4_scene`).
     h4_active: bool,
@@ -3939,6 +3948,7 @@ impl App {
             h4_active: false,
             h3_load: None,
             h3_active: false,
+            h3_cfxs: None,
             h4_pending_mvar: None,
             h3_pending_mvar: None,
             h3_scene: None,
@@ -5395,6 +5405,7 @@ impl App {
         }
         // Locally-placed objects (standalone forge editor) MERGED with the variant and scenario
         // objects below.
+        self.h3_settle_links(); // #h3-link before the frame reads the object list
         let mut objects: Vec<ObjectInfo> = Vec::new();
         // Merge the base scenario's PERMANENT scenery (already filtered by the
         // placement-flag test `& 0x41 == 0`, so spawn/forge content the variant owns is excluded).
@@ -5473,7 +5484,7 @@ impl App {
         // The per-object SCALED flag is inside ObjMeta::scale; the global "Scaled
         // objects" switch empties the map outright (no object scales).
         let sconv = self.sc_convention;
-        let scales: std::collections::HashMap<u32, f32> = if self.obj_globals.scaled {
+        let mut scales: std::collections::HashMap<u32, f32> = if self.obj_globals.scaled {
             self.mvar_meta
                 .iter()
                 .filter_map(|(&d, m)| {
@@ -5486,6 +5497,7 @@ impl App {
         } else {
             Default::default()
         };
+        scales.extend(self.h3_fixed_scales()); // #h3-fixed
         // Objects FORCED into the sun shadow map (SHADOW flag / green+scale rule),
         // unless the global "Shadow casters (Forge)" switch is off (engine-default casters such as
         // vehicles are decided in the scene from the obje tag and are not affected).
@@ -5914,6 +5926,7 @@ impl App {
             selected_datum: self.selected_datum,
             shapes: self.shapes.clone(),
             sel_shape: self.sel_shape,
+            h3_limits: self.h3_edit.limits.clone(),
             import_poses: self.imports.iter().map(|m| (m.pos, m.fwd, m.up, m.scale)).collect(),
         }
     }
@@ -5933,6 +5946,7 @@ impl App {
         self.local_objects = s.local_objects;
         self.mvar_meta = s.mvar_meta;
         self.mvar_colors = s.mvar_colors;
+        self.h3_edit.limits = s.h3_limits;
         self.selected_set = s.selected_set;
         self.selected_datum = s.selected_datum;
         self.shapes = s.shapes;
@@ -7926,12 +7940,18 @@ impl App {
                     // Snapshot BEFORE duplicating so one Ctrl+Z reverts the whole dup+move.
                     self.push_edit_undo();
                     self.prop_snapshotted_for = None;
+                    let originals = self.movable_datums();
                     let dups = self.duplicate_selection();
                     if !dups.is_empty() {
                         self.selected_set = dups.clone();
                         self.selected_datum = dups.last().copied();
                         self.begin_xform(XformKind::Grab, ptr, true);
+                        // The scene has no shape for the copies until its next rebuild, so the faces
+                        // `begin_xform` gathered are empty and the magnet would stay dead for the
+                        // whole drag. A copy starts exactly on its original: use the original's.
+                        let faces = self.gather_snap_faces(&originals, originals.first().copied()).0;
                         if let Some(op) = self.xform.as_mut() {
+                            op.snap_src = snap::faces_for_copy(faces, &dups);
                             op.undo_pushed = true;
                         }
                         self.status = format!("Duplicated {} object(s) — move, click to place", dups.len());
@@ -8828,6 +8848,8 @@ impl App {
             // but never spawns.
             placement: mvar::PLACEMENT_DEFAULT_SPAWNABLE,
             h3_engine: 0,
+            h3_link: None,
+            h3_unlinked: false,
             boundary_shape: 0,
             boundary: [0; 4],
             weapon_clips: 0,
@@ -9153,6 +9175,11 @@ impl App {
                 Ok(format!("set {field} on {n} object(s)"))
             }
             EditorCommand::Set { datum, field, value } => {
+                if self.h3_active && matches!(field.as_str(), "parent" | "attached_to") { return self.h3_set_parent(datum, &value).map(|s| format!("0x{datum:08X} {s}")); } // #h3-link
+                if self.h3_active { if let Some(r) = self.h3_set_limit(datum, &field, &value) { return r.map(|s| format!("0x{datum:08X} {s}")); } } // #h3-limits
+                if self.h3_active && field == "symmetry" && matches!(value.trim(), "forge" | "never") && h3::scenario::is_scenario_datum(datum) {
+                    return Err("an object of the map's own cannot be Forge only: the game reads that as asymmetric".into());
+                }
                 let mut labels = self.mvar_labels.clone(); // label names for the Halo 4 fields
                 let m = self.mvar_meta.get_mut(&datum).ok_or_else(|| format!("no editable object 0x{datum:08X}"))?;
                 // A Halo 4 object takes its own field names first (h4_app.rs); the
@@ -11226,6 +11253,7 @@ impl App {
         }
         if let (true, Some(m)) = (self.h3_active, self.mvar_meta.get(&datum)) {
             s.push_str(&h3::app::h3_dump_lines(m));
+            s.push_str(&self.h3_limits_line(datum));
         } else if let Some(m) = self.mvar_meta.get(&datum) {
             let team_i = if m.team == 0xFF { -1 } else { m.team as i32 };
             let shapes = ["none", "sphere", "cylinder", "box"];
@@ -11329,6 +11357,8 @@ impl App {
             label: String::new(),
             placement: mvar::PLACEMENT_DEFAULT_SPAWNABLE,
             h3_engine: 0,
+            h3_link: None,
+            h3_unlinked: false,
             boundary_shape: 0,
             boundary: [0; 4],
             weapon_clips: 0,
@@ -12528,6 +12558,11 @@ impl App {
                     // key is 1.0 (`apply_post`), so show the authored stops themselves.
                     self.ll_min_ev = x.exposure_range[0];
                     self.ll_max_ev = x.exposure_range[1];
+                } else if h4 {
+                    // Halo 3 shares the engine meter: absolute gains, 2^stops / 1.4938016
+                    let st = |g: f32| (g / h4::lighting::gain_of_stops(0.0)).max(1e-6).log2();
+                    self.ll_min_ev = st(lo_g);
+                    self.ll_max_ev = st(hi_g);
                 } else {
                     // Reach: `set_auto_exposure` stores the band as key * 10 * 2^EV gains.
                     let c = (key * 10.0).max(1e-4);
@@ -12607,6 +12642,10 @@ impl App {
                 self.renderer.set_exp_cal(q, self.ll_meter_cal);
                 self.renderer.set_lighting_mults(self.ll_sun, self.ll_ambient, self.ll_lightmap);
                 self.renderer.set_fog_wu(self.ll_fog);
+                if self.h3_active {
+                    h3::lighting::apply_post(&mut self.renderer, q, self.h3_cfxs.as_ref());
+                    self.ll_seeded = false;
+                }
             }
     }
 
@@ -16443,6 +16482,8 @@ impl App {
                 },
                 placement: o.placement,
                 h3_engine: 0,
+                h3_link: None,
+                h3_unlinked: false,
                 boundary_shape: o.boundary_shape,
                 boundary: o.boundary,
                 weapon_clips: o.weapon_clips,
@@ -16989,6 +17030,11 @@ impl App {
                 self.preview_min = bmin;
                 self.preview_max = bmax;
                 self.preview_ok = true;
+                // #h3-effects an effect is bigger than the marker cube that stands for it
+                self.h3_edit.preview_at = at;
+                if self.h3_active && self.h3_effect_only(obj_tag) {
+                    (self.preview_min, self.preview_max, self.preview_radius) = (self.preview_center - glam::Vec3::splat(1.5), self.preview_center + glam::Vec3::splat(1.5), 2.6);
+                }
             } else if matches!(built, Err(true)) {
                 // Decode still in flight (background predecode): retry next frame.
                 self.preview_for = None;
@@ -17046,8 +17092,11 @@ impl App {
         // animated materials move in a 190-pixel thumbnail, so it now runs only while the pointer
         // is actually on the thumbnail; otherwise the preview is still redrawn the instant the
         // model, orbit or zoom changes, which is every case a user can see.
-        let animate = self.noopt || resp.hovered() || resp.dragged();
+        // #h3-effects an effect IS its motion: its thumbnail always plays
+        let effect = self.h3_active && self.h3_effect_only(obj_tag);
+        let animate = self.noopt || effect || resp.hovered() || resp.dragged();
         if changed || (animate && self.preview_frame % 6 == 0) {
+            if self.h3_active { self.h3_preview_effects(obj_tag, &cam, t); }
             self.preview_renderer.render(&self.render_state.device, &self.render_state.queue, &cam, t);
             self.preview_last = Some(key);
         }
@@ -19989,6 +20038,7 @@ impl eframe::App for App {
                     // Model preview beside the list (render-model of the selected object).
                     ui.vertical(|ui| {
                         self.show_preview(ui, ctx);
+                        if let Some(t) = self.h3_selected_item_tag() { self.h3_sound_button(ui, t); } // #h3-sound
                     });
                 });
             }
@@ -20063,7 +20113,24 @@ impl eframe::App for App {
                 // material readouts are under Settings > Advanced). Edits mutate the in-memory
                 // record (written by File > Save); team/color/position also drive the live
                 // render immediately.
-                if let Some(m0) = self.mvar_meta.get(&datum).cloned() {
+                if self.h3_is_fixed(datum) {
+                    // #h3-fixed a part of the map Forge does not manage: deleting is all a variant can do to it
+                    ui.strong("Part of the map");
+                    if let Some(m) = self.mvar_meta.get(&datum) { ui.small(prettify_stringid(&m.name)).on_hover_text(&m.name); }
+                    self.identity_rows_ui(ui, datum, false);
+                    let tag = self.h3_tag_of(datum);
+                    let copy = self.h3_edit.items.iter().any(|i| Some(i.tag) == tag);
+                    ui.small(if copy && self.h3_is_machine(datum) { "Moving this replaces it with a copy, and a copied machine never turns or opens." }
+                        else if copy && self.h3_is_sound(datum) { "Moving this replaces it with a copy, which is heard at the sound's own distance even if the map changed that." }
+                        else if copy { "Moving this replaces it with a copy that you can also edit." } else { "Halo 3 can only delete this, not move or change it." });
+                    ui.horizontal(|ui| {
+                        if copy && ui.button("Edit").on_hover_text("Replace it with a copy in the same place, to set its game modes, physics or what it is attached to.").clicked() {
+                            self.push_edit_undo();
+                            if let Err(e) = self.h3_replace_fixed(datum) { self.spawn_status = e; }
+                        }
+                        if ui.button("Delete").clicked() { self.delete_selection(); }
+                    });
+                } else if let Some(m0) = self.mvar_meta.get(&datum).cloned() {
                     // Say plainly how many objects these fields will hit. A panel that
                     // silently edits 40 objects is as bad as one that silently edits 1.
                     let n_sel = self.selected_set.iter().filter(|d| self.mvar_meta.contains_key(d)).count();
@@ -20370,6 +20437,19 @@ impl eframe::App for App {
                         // Halo 4 objects carry up to FOUR labels (labels 2-4 here).
                         self.h4_rows_labels(ui, &mut m);
 
+                        // Reach throws a record with a parent away when it loads the variant (see
+                        // reach_properties.rs), so there it is only ever shown to be cleared.
+                        if m.h4.is_none() {
+                            if m.spawn_rel >= 0 {
+                                ui.label("parent");
+                                ui.vertical(|ui| {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 170, 60), format!("slot {}: this object is missing in game", m.spawn_rel))
+                                        .on_hover_text("Reach does not load objects that have a parent.");
+                                    if ui.button("Remove the parent").clicked() { m.spawn_rel = -1; }
+                                });
+                                ui.end_row();
+                            }
+                        } else {
                         // Pick a PARENT object (spawn-relative-to). The engine groups
                         // the child under the parent (cascade-delete + attachment); the child's own
                         // transform stays absolute. Candidates are objects with a known .mvar slot
@@ -20398,14 +20478,14 @@ impl eframe::App for App {
                                 }
                             });
                         ui.end_row();
+                        }
                         } // end of the Reach / Halo 4 label + parent rows
 
-                        // Placement flags — named per the engine's own labels (reach_tag_test
-                        // `scenario_map_variant.cpp`): physics (bits6-7), symmetry (bits2-3, as the
-                        // `asymmetric_placement`/`symmetric_placement` pair), placed-at-start (bit4
-                        // `not_initially_placed`, INVERTED), hide-unless-required (bit0), unique (bit5).
+                        // Placement flags, named per the engine's own labels: see mvar::PLACE_* (#placement-bits).
                         if self.h3_active {
-                            self.h3_rows_placement(ui, &mut m);
+                            self.h3_rows_placement(ui, datum, &mut m);
+                            self.h3_rows_link(ui, datum, &m);
+                            self.h3_rows_limits(ui, datum, &m);
                         } else {
                         ui.label("placement");
                         ui.vertical(|ui| {
@@ -20430,12 +20510,14 @@ impl eframe::App for App {
                                     0x0C => "both",
                                     mvar::PLACE_SYMMETRIC => "symmetric",
                                     mvar::PLACE_ASYMMETRIC => "asymmetric",
+                                    // Reach creates it either way (haloreach.dll 0x18006F070: neither bit = no filter)
+                                    _ if !self.h4_active => "both (not set)",
                                     _ => "never",
                                 };
                                 egui::ComboBox::from_id_salt("mvar-sym")
                                     .selected_text(sym_txt)
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut sym, 0u8, "never");
+                                        if self.h4_active { ui.selectable_value(&mut sym, 0u8, "never"); }
                                         ui.selectable_value(&mut sym, mvar::PLACE_SYMMETRIC, "symmetric");
                                         ui.selectable_value(&mut sym, mvar::PLACE_ASYMMETRIC, "asymmetric");
                                         ui.selectable_value(&mut sym, 0x0Cu8, "both");
@@ -20445,7 +20527,7 @@ impl eframe::App for App {
                             // Placed at start (bit4 `not_initially_placed`, INVERTED).
                             let mut at_start = m.placement & mvar::PLACE_NOT_AT_START == 0;
                             if ui.checkbox(&mut at_start, "placed at start")
-                                .on_hover_text("Object spawns when the match starts (engine bit4 not_initially_placed, inverted)")
+                                .on_hover_text("On = on the map when the match starts. Off = it arrives once its respawn time has passed (never, if that is 0)")
                                 .changed()
                             {
                                 if at_start { m.placement &= !mvar::PLACE_NOT_AT_START; }
@@ -20458,11 +20540,11 @@ impl eframe::App for App {
                                 }
                             };
                             bit(ui, mvar::PLACE_HIDE_UNLESS_REQUIRED, "game-type specific",
-                                "hide_unless_required (bit0): only appears when a gametype/megalo script requires this object type");
+                                "hide_unless_required (bit5): only appears when a gametype/megalo script requires this object type");
                             bit(ui, mvar::PLACE_UNIQUE_SPAWN, "unique spawn",
-                                "unique_spawn (bit5)");
+                                "unique_spawn (bit0)");
                             bit(ui, mvar::PLACE_IS_SHORTCUT, "shortcut",
-                                "is_shortcut (bit1)");
+                                "is_shortcut (bit4): only appears when the gametype has shortcuts turned on, so most gametypes leave it out");
                         });
                         ui.end_row();
                         } // end of the Reach / Halo 4 placement row
@@ -20511,18 +20593,19 @@ impl eframe::App for App {
                                 "Quebec", "Romeo", "Sierra", "Tango", "Uniform", "Victor", "Whiskey",
                                 "Xray", "Yankee", "Zulu",
                             ];
+                            // The file holds 32 and the game only compares the numbers: 26-31 work in
+                            // game (tried on Battle Canyon) though Forge cannot pick them.
+                            let name = |i: u8| NATO.get(i as usize).map_or_else(|| format!("Extra {} (not in Forge)", i as i32 - 25), |n| n.to_string());
                             ui.label("channel");
                             egui::ComboBox::from_id_salt("mvar-telechan")
-                                .selected_text(NATO.get(m.tele_channel as usize).copied().unwrap_or("?"))
+                                .selected_text(name(m.tele_channel))
                                 .show_ui(ui, |ui| {
-                                    for (i, n) in NATO.iter().enumerate() {
-                                        ui.selectable_value(&mut m.tele_channel, i as u8, *n);
-                                    }
+                                    for i in 0..32u8 { ui.selectable_value(&mut m.tele_channel, i, name(i)); }
                                 });
                             ui.end_row();
-                            // Passability (5 bits) — bits0-3 = ALLOW projectiles/flying/heavy-land/
-                            // light-land vehicles; bit4 = DISALLOW players (INVERTED: clear = allowed).
-                            // Default 0x00 = players-only. RE'd from reach_tag_test teleporter_passability_flags.
+                            // Passability (5 bits): bit 0 = DISALLOW players (inverted), 1 light land, 2 heavy land,
+                            // 3 flying, 4 projectiles. Order of reach_tag_test's flag list, and what haloreach.dll
+                            // 0x180190B10 tests for object types 7 / 8 / 9. 0 = the teleporter's own default.
                             ui.label("passability");
                             ui.vertical(|ui| {
                                 let mut allow = |ui: &mut egui::Ui, mask: u8, label: &str| {
@@ -20531,14 +20614,13 @@ impl eframe::App for App {
                                         if on { m.tele_passability |= mask; } else { m.tele_passability &= !mask; }
                                     }
                                 };
-                                allow(ui, 0x01, "Projectiles");
-                                allow(ui, 0x02, "Flying vehicles");
+                                allow(ui, 0x02, "Light land vehicles");
                                 allow(ui, 0x04, "Heavy land vehicles");
-                                allow(ui, 0x08, "Light land vehicles");
-                                // Players: INVERTED bit4 — checkbox "Players" = NOT bit4.
-                                let mut players = m.tele_passability & 0x10 == 0;
-                                if ui.checkbox(&mut players, "Players").on_hover_text("bit4 is 'disallow players' — this checkbox is inverted").changed() {
-                                    if players { m.tele_passability &= !0x10; } else { m.tele_passability |= 0x10; }
+                                allow(ui, 0x08, "Flying vehicles");
+                                allow(ui, 0x10, "Projectiles");
+                                let mut players = m.tele_passability & 0x01 == 0;
+                                if ui.checkbox(&mut players, "Players").changed() {
+                                    if players { m.tele_passability &= !0x01; } else { m.tele_passability |= 0x01; }
                                 }
                             });
                             ui.end_row();
@@ -20561,6 +20643,9 @@ impl eframe::App for App {
                         ui.end_row();
                     });
 
+                    self.h3_run_link_request(datum); // #h3-link
+                    self.h3_run_limit_request(datum); // #h3-limits
+                    if let Some(t) = self.h3_tag_of(datum) { self.h3_sound_button(ui, t); } // #h3-sound
                     let mut scale_edit = self.prop_scale_edit.take();
                     if m != m0 || scale_edit.is_some() {
                         // One snapshot per contiguous edit-session on this object.
@@ -20926,7 +21011,7 @@ impl eframe::App for App {
                     if let Some((spent, max)) = self.h3_live_budget().filter(|&(_, max)| max > 0.0) {
                         let bcol = if spent > max { egui::Color32::from_rgb(230, 90, 90) } else if spent >= max * 0.9 { egui::Color32::from_rgb(230, 190, 80) } else { ui.visuals().text_color() };
                         ui.colored_label(bcol, egui::RichText::new(format!("Budget: {spent:.0} / {max:.0}")).strong())
-                            .on_hover_text("The price of every Forge object against this variant's budget. Saving past it asks first.");
+                            .on_hover_text("The price of every Forge object against this variant's budget. Only Forge holds you to it: a match does not, and neither does HMS.");
                         ui.separator();
                     }
                 });
@@ -20983,6 +21068,7 @@ impl eframe::App for App {
             // costs an egui pass and nothing else -- and because the gate is here rather than in
             // the repaint requests, it holds even if something asks for a repaint at the full
             // rate. Always open while the window is focused (see `App::scene_render_due`).
+            if self.h3_edit.sound.tick() { ctx.request_repaint_after(std::time::Duration::from_millis(100)); } // #h3-sound
             let draw_scene = self.scene_render_due(ctx);
             let sim_particles = draw_scene && self.gfx.simulate_particles(self.gfx_frame);
             let want_flares = draw_scene && self.gfx.lens_flares && !self.gfx.flat_mode;
@@ -21004,6 +21090,7 @@ impl eframe::App for App {
                     }
                 }
             }
+            if self.h3_active && sim_particles { self.h3_draw_effects(time); } // #h3-effects
             if self.gfx.particle_rate == 0 || self.gfx.flat_mode {
                 // Particles switched off entirely: drop the last batch so the final simulated
                 // frame cannot sit frozen in mid-air. (Assigning an empty Vec is free.)
@@ -23164,6 +23251,299 @@ mod save_stress {
             }
         }
         eprintln!("TOTAL: {oob} out-of-bounds of {tot} objects across {files} variants");
+    }
+
+    /// Per map: what a record's 5-bit item number reaches past the end of its palette entry's variant
+    /// block. The spawn code (haloreach.dll 0x18006EFA0) indexes the block without a range check.
+    #[test]
+    #[ignore]
+    fn palette_overrun_probe() {
+        let exe = std::env::current_exe().unwrap();
+        let Some(dll) = exe.ancestors().skip(1).take(3).map(|r| r.join(crate::PAYLOAD_DLL)).find(|p| p.is_file()) else { panic!("no native library beside the test") };
+        let Ok(native) = hms_native::NativeDll::load(&dll) else { return };
+        for p in crate::reach_sound::probes_support::reach_maps() {
+            let Ok(cache) = native.open_cache(&p.to_string_lossy()) else { continue };
+            let Some(scnr) = native.find_scenario(cache) else { continue };
+            let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+            let Some(h) = native.tag_meta(cache, scnr, 0x228, 8) else { continue };
+            let known: std::collections::HashSet<u32> = native.scnr_forge_palette_full(cache, scnr).iter().map(|e| e.tag_short & 0xFFFF).collect();
+            let (mut listed, mut found) = (0, 0);
+            let (mut entries, mut over, mut new) = (0, 0, std::collections::BTreeMap::<String, (u32, u32)>::new());
+            for c in 0..u(&h, 0).min(64) {
+                let Some(cat) = native.tag_ptr_bytes(cache, u(&h, 4) + c * 5, 0x14) else { continue };
+                for e in 0..u(&cat, 8).min(256) {
+                    let q = entries; entries += 1;
+                    let Some(ent) = native.tag_ptr_bytes(cache, u(&cat, 12) + e * 7, 0x1C) else { continue };
+                    for item in 0..32 {
+                        let inside = item < u(&ent, 4);
+                        if inside { listed += 1; }
+                        let Some(v) = native.tag_ptr_bytes(cache, u(&ent, 8) + item * 6, 0x18) else { continue };
+                        // the engine only uses the low half: the tag index
+                        let tag = u(&v, 0x10);
+                        if tag == 0 || tag == u32::MAX { continue; }
+                        let Some(class) = native.tag_class(cache, tag & 0xFFFF) else { continue };
+                        let object = ["bipd", "vehi", "weap", "eqip", "term", "proj", "scen", "mach", "ctrl", "ssce", "bloc", "crea", "efsc", "gint"].contains(&class.as_str());
+                        if inside { found += object as u32; continue; }
+                        if !object { continue; }
+                        let group = class;
+                        // what the spawn code needs of it: a model (obje +0x70) and multiplayer properties (+0x140)
+                        if !known.contains(&(tag & 0xFFFF)) {
+                            let m = |o: u32| native.tag_meta(cache, tag & 0xFFFF, o, 4).map_or(0, |b| u(&b, 0));
+                            eprintln!("OBJ{} {} q{q} item {item} {group} {} tag {tag:08x} model {:08x} mp-block {} variant sid {:08x} type {}", if item == u(&ent, 4) { "1ST" } else { "" }, p.file_stem().unwrap().to_string_lossy(), native.tag_name(cache, tag & 0xFFFF).unwrap_or_default(), m(0x70), m(0x140), u(&v, 0x14), m(0) & 0xFFFF);
+                        }
+                        over += 1;
+                        if !known.contains(&(tag & 0xFFFF)) { new.entry(format!("{group} {}", native.tag_name(cache, tag & 0xFFFF).unwrap_or_default())).or_insert((q, item)); }
+                    }
+                }
+            }
+            eprintln!("MAP {:<18} CHECK in range {found}/{listed} entries {entries} known {} reachable past the end {over} NEW {}: {:?}", p.file_stem().unwrap().to_string_lossy(), known.len(), new.len(), new.iter().take(60).collect::<Vec<_>>());
+        }
+    }
+
+    /// Writes the Battle Canyon trial of values Forge's menus do not offer (HMS_REACH_BEYOND_OUT=<new file>):
+    /// red spawn = a teleporter pair on channel 31 (Forge stops at 25), blue spawn = one on channel 30 whose
+    /// exit stands above the map's own position box, on a frozen floor. Positions are decoded against
+    /// the FILE's box (haloreach.dll 0x18006D468 -> Bitstream_ReadCompressedVector3 with variant+0x2C8).
+    #[test]
+    #[ignore]
+    fn write_reach_beyond_trial() {
+        let exe = std::env::current_exe().unwrap();
+        let dll = exe.ancestors().skip(1).take(3).map(|r| r.join(crate::PAYLOAD_DLL)).find(|p| p.is_file()).expect("native library");
+        let native = hms_native::NativeDll::load(&dll).unwrap();
+        let map = crate::reach_sound::probes_support::reach_maps().into_iter().find(|p| p.file_name().map_or(false, |n| n == "cex_beaver_creek.map")).expect("Battle Canyon");
+        let src = map.parent().unwrap().parent().unwrap().join("hopper_map_variants/beaver_creek_default_031.mvar");
+        let cache = native.open_cache(&map.to_string_lossy()).unwrap();
+        let scnr = native.find_scenario(cache).unwrap();
+        let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let mut find: std::collections::HashMap<String, (u16, u8)> = Default::default();
+        let h = native.tag_meta(cache, scnr, 0x228, 8).unwrap();
+        let mut q = 0u16;
+        for c in 0..u(&h, 0) {
+            let cat = native.tag_ptr_bytes(cache, u(&h, 4) + c * 5, 0x14).unwrap();
+            for e in 0..u(&cat, 8) {
+                let b = native.tag_ptr_bytes(cache, u(&cat, 12) + e * 7, 0x1C).unwrap();
+                for i in 0..u(&b, 4) {
+                    let t = native.tag_ptr_bytes(cache, u(&b, 8) + i * 6, 0x18).map_or(0, |b| u(&b, 0x10) & 0xFFFF);
+                    find.entry(native.tag_name(cache, t).unwrap_or_default().rsplit('\\').next().unwrap().to_string()).or_insert((q, i as u8));
+                }
+                q += 1;
+            }
+        }
+        let v = mvar::parse_variant(&src).unwrap();
+        let old = v.globals.bounds;
+        eprintln!("BEYOND box x {:.1}..{:.1} y {:.1}..{:.1} z {:.1}..{:.1}", old[0], old[1], old[2], old[3], old[4], old[5]);
+        let mut bounds = old;
+        bounds[5] = old[5] + 40.0;
+        let wu = |f: f32| (f / 200.0 * 2047.0).round() as u16;
+        let make = |name: &str, pos: [f32; 3], fwd: [f32; 3], ty: u8, chan: u8| {
+            let (q, item) = find[name];
+            let mut o = mvar::new_placed_object(q, item, pos, fwd, [0.0, 0.0, 1.0], 8, -1);
+            o.cached_type = ty;
+            o.placement |= 0x40;
+            if ty != 0 { (o.boundary_shape, o.boundary, o.tele_channel) = (2, [wu(0.6), wu(1.0), wu(0.3), 0], chan); }
+            o
+        };
+        let spawn = find["initial_spawn_point"];
+        let of = |team: u8| v.objects.iter().find(|o| o.team == team && (o.folder, o.item) == spawn).expect("a team spawn");
+        let ahead = |o: &mvar::PlacedObject, d: f32| [o.pos[0] + o.fwd[0] * d, o.pos[1] + o.fwd[1] * d, o.pos[2] + 0.1];
+        let (red, blue) = (of(0), of(1));
+        let top = old[5] + 10.0;
+        let at = ahead(blue, 8.0);
+        let mut adds = vec![
+            make("ff_teleporter_sender", ahead(red, 3.0), red.fwd, 13, 31),
+            make("ff_teleporter_receiver", ahead(red, 9.0), red.fwd, 14, 31),
+            make("ff_teleporter_sender", ahead(blue, 3.0), blue.fwd, 13, 30),
+            make("ff_teleporter_receiver", [at[0], at[1], top + 0.6], blue.fwd, 14, 30),
+        ];
+        for i in -2..=2 { for j in -2..=2 { adds.push(make("barricade_large", [at[0] + i as f32 * 0.8, at[1] + j as f32 * 0.8, top - 0.6], [1.0, 0.0, 0.0], 0, 0)); } }
+        let Some(out) = std::env::var_os("HMS_REACH_BEYOND_OUT").map(std::path::PathBuf::from) else { return };
+        assert!(!out.exists(), "never overwrites");
+        let head = mvar::HeaderEdits { title: Some("Beyond Forge Test".into()), description: Some("Red: hidden channel teleporter. Blue: teleporter to above the map's limits.".into()), bounds: Some(bounds), ..Default::default() };
+        assert_eq!(mvar::save_with_edits(&src, &out, &Default::default(), &adds, Some(&head)).unwrap(), adds.len());
+        let back = mvar::parse_variant(&out).unwrap();
+        assert_eq!(back.objects.len(), v.objects.len() + adds.len());
+        assert_eq!(back.globals.bounds, bounds);
+        for a in &adds {
+            let b = back.objects.iter().find(|b| (b.folder, b.item, b.tele_channel) == (a.folder, a.item, a.tele_channel) && (0..3).all(|k| (b.pos[k] - a.pos[k]).abs() < 0.05)).expect("written as asked");
+            if a.cached_type != 0 { eprintln!("BEYOND slot {} type {} channel {} shape {} {:?} at {:.2?}, above the map's box: {}", b.slot, b.cached_type, b.tele_channel, b.boundary_shape, b.boundary, b.pos, b.pos[2] > old[5]); }
+        }
+        // the wider box must not have moved the objects already there
+        let worst = v.objects.iter().zip(&back.objects).map(|(a, b)| (0..3).map(|k| (a.pos[k] - b.pos[k]).abs()).fold(0.0, f32::max)).fold(0.0, f32::max);
+        eprintln!("BEYOND original objects moved by at most {worst:.4}");
+        assert!(worst < 0.01);
+    }
+
+    /// Scan: what a record reaches with the item limit off (map id in the file differs from the
+    /// map's: haloreach.dll 0x18006C2E4 / 0x18006C948), and through an entry number past the last one,
+    /// which 0x18006CF60 resolves to category -1, entry -1. Only objects Reach can create are printed.
+    #[test]
+    #[ignore]
+    fn reach_unchecked_entry_probe() {
+        let exe = std::env::current_exe().unwrap();
+        let dll = exe.ancestors().skip(1).take(3).map(|r| r.join(crate::PAYLOAD_DLL)).find(|p| p.is_file()).expect("native library");
+        let native = hms_native::NativeDll::load(&dll).unwrap();
+        let dir = crate::reach_sound::probes_support::reach_maps().iter().find(|p| p.ends_with("maps/forge_halo.map")).and_then(|p| p.parent().map(|d| d.to_path_buf())).expect("Reach maps folder");
+        let mut maps: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "map") && !p.to_string_lossy().contains(" - Copy")).collect();
+        maps.sort();
+        let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        for p in maps {
+            let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let Ok(cache) = native.open_cache(&p.to_string_lossy()) else { eprintln!("UNC {stem}: cannot open"); continue };
+            let Some(scnr) = native.find_scenario(cache) else { eprintln!("UNC {stem}: no scenario"); continue };
+            let Some(h) = native.tag_meta(cache, scnr, 0x228, 8) else { eprintln!("UNC {stem}: no palette field"); continue };
+            let map_id = native.tag_meta(cache, scnr, 0x10, 4).map_or(0, |b| u(&b, 0));
+            let mut known = std::collections::HashSet::new();
+            let mut rows: Vec<(i32, u32, u32)> = Vec::new(); // entry, count, variant pointer
+            for c in 0..u(&h, 0).min(64) {
+                let Some(cat) = native.tag_ptr_bytes(cache, u(&h, 4) + c * 5, 0x14) else { continue };
+                for e in 0..u(&cat, 8).min(256) { if let Some(b) = native.tag_ptr_bytes(cache, u(&cat, 12) + e * 7, 0x1C) { rows.push((rows.len() as i32, u(&b, 4), u(&b, 8))); } }
+            }
+            let before = (u(&h, 0) > 0).then(|| native.tag_ptr_bytes(cache, u(&h, 4).wrapping_sub(5), 0x14)).flatten().map(|c| u(&c, 12));
+            let past = before.and_then(|e| native.tag_ptr_bytes(cache, e.wrapping_sub(7), 0x1C));
+            if let Some(b) = &past { rows.push((-1, u(b, 4), u(b, 8))); }
+            let tag_at = |v: u32, i: u32| native.tag_ptr_bytes(cache, v.wrapping_add(i * 6), 0x18).map(|b| u(&b, 0x10)).filter(|t| *t != 0 && *t != u32::MAX).map(|t| t & 0xFFFF);
+            for (q, n, v) in &rows { if *q >= 0 { for i in 0..*n { known.extend(tag_at(*v, i)); } } }
+            let mut hits: std::collections::BTreeMap<String, (i32, u32)> = Default::default();
+            for (q, n, v) in &rows {
+                for i in (if *q < 0 { 0 } else { *n })..32 {
+                    let Some(t) = tag_at(*v, i) else { continue };
+                    let Some(class) = native.tag_class(cache, t) else { continue };
+                    if known.contains(&t) || !["bipd", "vehi", "weap", "eqip", "term", "proj", "scen", "mach", "ctrl", "ssce", "bloc", "crea", "efsc", "gint"].contains(&class.as_str()) { continue; }
+                    let g = |o: u32| native.tag_meta(cache, t, o, 4).map_or(0, |b| u(&b, 0));
+                    let ok = g(0x70) != u32::MAX && g(0x140) > 0;
+                    if ok { hits.entry(format!("{class} {}", native.tag_name(cache, t).unwrap_or_default())).or_insert((*q, i)); }
+                }
+            }
+            eprintln!("UNC {stem} map id {map_id} categories {} entries {} entry -1: {} -> {hits:?}", u(&h, 0), rows.iter().filter(|r| r.0 >= 0).count(),
+                match (&before, &past) { (_, Some(b)) => format!("count {} at {:08x}", u(b, 4), u(b, 8)), (Some(e), None) => format!("dead pointer {e:08x}"), _ => "none".into() });
+        }
+    }
+
+    /// Writes the Battle Canyon trial (HMS_REACH_TRIAL_OUT=<new file>): the one object of the stock maps
+    /// that a record can reach past the end of its palette entry and that Reach can also spawn. The
+    /// load clamps the item number to the entry's variant count (haloreach.dll 0x18006C609), so only
+    /// the slot just past the end counts; the object needs a model and multiplayer properties.
+    #[test]
+    #[ignore]
+    fn write_reach_overrun_trial() {
+        let exe = std::env::current_exe().unwrap();
+        let dll = exe.ancestors().skip(1).take(3).map(|r| r.join(crate::PAYLOAD_DLL)).find(|p| p.is_file()).expect("native library");
+        let native = hms_native::NativeDll::load(&dll).unwrap();
+        let map = crate::reach_sound::probes_support::reach_maps().into_iter().find(|p| p.file_name().map_or(false, |n| n == "cex_beaver_creek.map")).expect("Battle Canyon");
+        let src = map.parent().unwrap().parent().unwrap().join("hopper_map_variants/beaver_creek_default_031.mvar");
+        let cache = native.open_cache(&map.to_string_lossy()).unwrap();
+        let scnr = native.find_scenario(cache).unwrap();
+        let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        // flat entry order, as the engine counts it
+        let h = native.tag_meta(cache, scnr, 0x228, 8).unwrap();
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        for c in 0..u(&h, 0) {
+            let cat = native.tag_ptr_bytes(cache, u(&h, 4) + c * 5, 0x14).unwrap();
+            for e in 0..u(&cat, 8) { let b = native.tag_ptr_bytes(cache, u(&cat, 12) + e * 7, 0x1C).unwrap(); entries.push((u(&b, 4), u(&b, 8))); }
+        }
+        let tag_at = |q: usize, item: u32| native.tag_ptr_bytes(cache, entries[q].1 + item * 6, 0x18).map_or(0, |b| u(&b, 0x10) & 0xFFFF);
+        let name = |t: u32| native.tag_name(cache, t).unwrap_or_default();
+        let (q, item, tag) = (0..entries.len()).map(|q| (q, entries[q].0, tag_at(q, entries[q].0))).find(|(_, _, t)| name(*t).ends_with("invisible_cube_of_derek")).expect("the cube");
+        let f = |o: u32| f32::from_bits(u(&native.tag_meta(cache, tag, o, 4).unwrap(), 0));
+        let hlmt = u(&native.tag_meta(cache, tag, 0x70, 4).unwrap(), 0) & 0xFFFF;
+        let refs: Vec<String> = [0xC, 0x1C, 0x3C].iter().map(|&o| native.tag_meta(cache, hlmt, o, 4).map(|b| u(&b, 0)).filter(|v| *v != u32::MAX).map_or("none".into(), |v| name(v & 0xFFFF))).collect();
+        eprintln!("CUBE entry {q} item {item} radius {:.2} centre {:.2} {:.2} {:.2}; model / collision / physics: {refs:?}; entry holds {:?}", f(4), f(8), f(12), f(16), (0..item).map(|i| name(tag_at(q, i))).collect::<Vec<_>>());
+        let v = mvar::parse_variant(&src).unwrap();
+        eprintln!("VARIANT map {} objects {} title {:?}", v.map_id, v.objects.len(), v.title);
+        for o in v.objects.iter().filter(|o| name(tag_at(o.folder as usize, o.item as u32)).contains("spawn")).take(12) {
+            eprintln!("SPAWN {} team {} pos {:.2?} fwd {:.2?} seq {}", name(tag_at(o.folder as usize, o.item as u32)).rsplit('\\').next().unwrap(), o.team, o.pos, o.fwd, o.spawn_seq);
+        }
+        let Some(out) = std::env::var_os("HMS_REACH_TRIAL_OUT").map(std::path::PathBuf::from) else { return };
+        assert!(!out.exists(), "never overwrites");
+        // straight ahead of each team's first spawn point
+        let mut adds = Vec::new();
+        for team in 0..2u8 {
+            let s = v.objects.iter().find(|o| o.team == team && name(tag_at(o.folder as usize, o.item as u32)).contains("spawn")).expect("a team spawn");
+            for (k, dist) in [2.0f32, 5.0].into_iter().enumerate() {
+                let pos = [s.pos[0] + s.fwd[0] * dist, s.pos[1] + s.fwd[1] * dist, s.pos[2] + 0.5 * k as f32];
+                adds.push(mvar::new_placed_object(q as u16, item as u8, pos, s.fwd, [0.0, 0.0, 1.0], 8, -1));
+            }
+        }
+        let head = mvar::HeaderEdits { title: Some("Hidden Cube Test".into()), description: Some("Invisible cubes ahead of the first red and blue spawns.".into()), ..Default::default() };
+        assert_eq!(mvar::save_with_edits(&src, &out, &Default::default(), &adds, Some(&head)).unwrap(), adds.len());
+        let back = mvar::parse_variant(&out).unwrap();
+        assert_eq!(back.objects.len(), v.objects.len() + adds.len());
+        for o in back.objects.iter().filter(|o| (o.folder as usize, o.item as u32) == (q, item)) { eprintln!("PLACED slot {} at {:.2?} parent {} flags {} placement {}", o.slot, o.pos, o.spawn_rel, o.flags, o.placement); }
+        assert_eq!(back.objects.iter().filter(|o| (o.folder as usize, o.item as u32) == (q, item)).count(), adds.len());
+    }
+
+    /// Writes the Battle Canyon spawn-rule trial (HMS_REACH_TRICKS_OUT=<new file>): one of each trick,
+    /// ahead of the first red and blue spawns. #placement-bits
+    #[test]
+    #[ignore]
+    fn write_reach_tricks_trial() {
+        let exe = std::env::current_exe().unwrap();
+        let dll = exe.ancestors().skip(1).take(3).map(|r| r.join(crate::PAYLOAD_DLL)).find(|p| p.is_file()).expect("native library");
+        let native = hms_native::NativeDll::load(&dll).unwrap();
+        let map = crate::reach_sound::probes_support::reach_maps().into_iter().find(|p| p.file_name().map_or(false, |n| n == "cex_beaver_creek.map")).expect("Battle Canyon");
+        let src = map.parent().unwrap().parent().unwrap().join("hopper_map_variants/beaver_creek_default_031.mvar");
+        let cache = native.open_cache(&map.to_string_lossy()).unwrap();
+        let scnr = native.find_scenario(cache).unwrap();
+        let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        // name -> (entry, item, the entry's own maximum)
+        let mut find: std::collections::HashMap<String, (u16, u8, u32)> = Default::default();
+        let h = native.tag_meta(cache, scnr, 0x228, 8).unwrap();
+        let mut q = 0u16;
+        for c in 0..u(&h, 0) {
+            let cat = native.tag_ptr_bytes(cache, u(&h, 4) + c * 5, 0x14).unwrap();
+            for e in 0..u(&cat, 8) {
+                let b = native.tag_ptr_bytes(cache, u(&cat, 12) + e * 7, 0x1C).unwrap();
+                for i in 0..u(&b, 4) {
+                    let t = native.tag_ptr_bytes(cache, u(&b, 8) + i * 6, 0x18).map_or(0, |b| u(&b, 0x10) & 0xFFFF);
+                    let n = native.tag_name(cache, t).unwrap_or_default();
+                    find.entry(n.rsplit('\\').next().unwrap().to_string()).or_insert((q, i as u8, u(&b, 0x10)));
+                }
+                q += 1;
+            }
+        }
+        let v = mvar::parse_variant(&src).unwrap();
+        let spawn = find["initial_spawn_point"];
+        // (object, record type, extra placement bits, respawn, metres ahead, to the side, up)
+        let rows: [(&str, u8, u8, u8, f32, f32, f32); 5] = [
+            ("rocket_launcher", 1, 0x40, 30, 2.0, -1.5, 0.8),                       // frozen in the air
+            ("space_crate", 0, mvar::PLACE_NOT_AT_START, 20, 4.0, 1.5, 0.3),        // arrives after 20 s
+            ("jersey_barrier", 0, mvar::PLACE_IS_SHORTCUT, 20, 4.0, -1.5, 0.3),     // the bit HMS used to write: should stay away
+            ("plasma_launcher", 1, 0, 5, 2.0, 1.5, 0.3),                            // multiplies
+            ("fusion_coil", 0, 0, 1, 6.0, 0.0, 0.3),                                // back at once
+        ];
+        let mut adds = Vec::new();
+        for team in 0..2u8 {
+            let s = v.objects.iter().find(|o| o.team == team && (o.folder, o.item) == (spawn.0, spawn.1)).expect("a team spawn");
+            for (name, ty, bits, respawn, ahead, side, up) in rows {
+                let (q, item, _) = find[name];
+                let pos = [s.pos[0] + s.fwd[0] * ahead - s.fwd[1] * side, s.pos[1] + s.fwd[1] * ahead + s.fwd[0] * side, s.pos[2] + up];
+                let mut o = mvar::new_placed_object(q, item, pos, s.fwd, [0.0, 0.0, 1.0], 8, -1);
+                (o.cached_type, o.respawn, o.placement) = (ty, respawn, o.placement | bits);
+                if ty == 1 { o.weapon_clips = 2; }
+                adds.push(o);
+            }
+        }
+        let mut quotas: Vec<(u8, u8)> = v.globals.quotas.iter().map(|q| (q.0, q.1)).collect();
+        for (name, _, _, _, _, _, _) in rows {
+            let (q, _, cap) = find[name];
+            let placed = v.objects.iter().chain(&adds).filter(|o| o.folder == q).count();
+            let row = &mut quotas[q as usize];
+            row.1 = row.1.max(placed as u8); // a save and the game both raise it to the number placed
+            if name == "plasma_launcher" { row.1 = (placed + 4) as u8; }
+            if name == "fusion_coil" { (row.0, row.1) = (placed as u8, row.1.max(placed as u8)); }
+            eprintln!("TRICK {name} entry {q} placed {placed} min/max {row:?} palette maximum {cap}");
+        }
+        let Some(out) = std::env::var_os("HMS_REACH_TRICKS_OUT").map(std::path::PathBuf::from) else { return };
+        assert!(!out.exists(), "never overwrites");
+        let head = mvar::HeaderEdits { title: Some("Spawn Tricks Test".into()), description: Some("Frozen rocket, late crate, multiplying launcher, instant coils.".into()), quotas: Some(quotas.clone()), ..Default::default() };
+        assert_eq!(mvar::save_with_edits(&src, &out, &Default::default(), &adds, Some(&head)).unwrap(), adds.len());
+        let back = mvar::parse_variant(&out).unwrap();
+        assert_eq!(back.objects.len(), v.objects.len() + adds.len());
+        for a in &adds {
+            let b = back.objects.iter().find(|b| (b.folder, b.item, b.placement, b.respawn) == (a.folder, a.item, a.placement, a.respawn) && (0..3).all(|k| (b.pos[k] - a.pos[k]).abs() < 0.05)).expect("written as asked");
+            eprintln!("WROTE slot {} entry {} placement 0x{:02x} respawn {} at {:.1?} [{}]", b.slot, b.folder, b.placement, b.respawn, b.pos, placement_summary(b.placement));
+        }
+        for (name, ..) in rows { let q = find[name].0 as usize; assert_eq!((back.globals.quotas[q].0, back.globals.quotas[q].1), quotas[q], "{name}"); }
     }
 
     /// Diagnostic: do any shipped variants use PARENTING (spawn_rel), and how much?

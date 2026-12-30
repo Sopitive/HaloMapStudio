@@ -4794,7 +4794,7 @@ impl MapFn {
     }
     /// Colour ramp ends of a colour blob: (c0 = output at f=0, c3 = output at f=1). Slot 1/2 may hold
     /// stale floats (spec §1.4) so only the outer slots are read.
-    fn decode_color_ramp(b: &[u8]) -> Option<([f32; 3], [f32; 3])> {
+    pub(crate) fn decode_color_ramp(b: &[u8]) -> Option<([f32; 3], [f32; 3])> {
         if b.len() < 0x14 || b[2] == 0 { return None; }
         let argb = |o: usize| { let v = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]); [((v >> 16) & 0xff) as f32 / 255.0, ((v >> 8) & 0xff) as f32 / 255.0, (v & 0xff) as f32 / 255.0] };
         Some((argb(4), argb(0x10)))
@@ -5682,7 +5682,7 @@ impl ParticleDef {
     /// Self-illum blend (additive / add_src_times_srcalpha) → colour × V_ILLUM_EXPOSURE.
     pub fn self_illum_blend(&self) -> bool { matches!(self.blend, 1 | 6 | 7 | 8 | 9) }
     /// GpuMesh blend routing for the particle pass: 0 alpha, 1 premul, 2 multiply, 3 double multiply, 4 additive.
-    fn pass_blend(&self) -> u8 {
+    pub(crate) fn pass_blend(&self) -> u8 {
         match self.blend { 1 | 6 | 7 | 8 | 9 => 4, 5 => 1, 2 => 2, 4 => 3, _ => 0 }
     }
 }
@@ -5747,7 +5747,7 @@ impl SplitMix64 {
 }
 
 /// One live particle's per-frame render state (built by `simulate_emitter`).
-struct LiveParticle {
+pub(crate) struct LiveParticle {
     pos: Vec3,
     vel: Vec3,
     color: [f32; 3],
@@ -5770,6 +5770,45 @@ pub struct ParticleBatch {
     pub verts: Vec<MeshVertex>,
     pub indices: Vec<u32>,
     pub count: usize,
+}
+
+/// Upload one particle definition's billboarded quads for the particle pass. `tex` = base map, palette,
+/// second base map, alpha map; `gamma` = whether the first three are gamma encoded. Shared by the Reach
+/// and Halo 3 lanes. #h3-effects
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_particle_batch(b: &ParticleBatch, tex: [Option<&wgpu::TextureView>; 4], white: &wgpu::TextureView, gamma: [bool; 3], gain: f32, mesh: &MeshRenderer, device: &wgpu::Device, queue: &wgpu::Queue) -> GpuMesh {
+    let [base, pal, base2, amap] = tex;
+    let base_v = base.unwrap_or(white);
+    let base2_v = base2.unwrap_or(base_v);
+    let pal_v = pal.unwrap_or(white);
+    let amap_v = amap.unwrap_or(base_v);
+    let [g_base, g_pal, g_base2] = gamma;
+    let d = &b.def;
+    let has_alpha_map = amap.is_some();
+    let mut gm = mesh.upload_mesh(
+        device, queue, &b.verts, &b.indices, &[Mat4::IDENTITY], Some(&[[1.0, 1.0, 1.0, 1.0]]),
+        Some(base_v), Some(pal_v), Some(base2_v), Some(amap_v), None, [0.0, 0.0], [1.0, 1.0], [0.0; 4], 0.0, 0.0,
+        [0.0, -1.0],
+        // mat_spec2 = per-second scroll of base_map / base_map2 xform offsets (overlays)
+        [d.scroll_base[0], d.scroll_base[1], d.scroll_base2[0], d.scroll_base2[1]],
+        // bump_xform = [depth_fade_range, black_point_on, palette_shift | alpha_mod, lane 5]
+        [if ev("HMS_PARTICLE_NO_DEPTHFADE").is_ok() { 0.0 } else { d.depth_fade_range }, if d.black_point_on { 1.0 } else { 0.0 }, if d.albedo == 8 { d.alpha_mod } else { d.palette_shift }, 5.0],
+        d.base_xform, d.base2_xform,
+        // env_ctl = [runtime blend enum, fog, self-illum blend, depth_fade mode]
+        [d.blend as f32, if d.fog_on { 1.0 } else { 0.0 }, if d.self_illum_blend() { 1.0 } else { 0.0 }, d.depth_fade_mode as f32],
+        None, false, 0.0,
+        // si_ctl = [gain, has_alpha_map, frame_blend, _]
+        [gain, if has_alpha_map { 1.0 } else { 0.0 }, if d.frame_blend { 1.0 } else { 0.0 }, ev("HMS_PARTICLE_DEBUG").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)],
+        None, None, [0.0; 4], [0.0; 4], None, None,
+        // xbump = self_illum constant colour (w = 1 when authored)
+        d.self_illum,
+        // xctl = [albedo option, gamma(base), gamma(palette), gamma(base2)]
+        [d.albedo as f32, if g_base { 1.0 } else { 0.0 }, if g_pal { 1.0 } else { 0.0 }, if g_base2 { 1.0 } else { 0.0 }],
+        None);
+    gm.set_blend_mode(d.pass_blend());
+    let c = b.verts.iter().fold(Vec3::ZERO, |a, v| a + Vec3::from(v.pos)) / b.verts.len() as f32;
+    gm.set_centroid([c.x, c.y, c.z]);
+    gm
 }
 
 fn fourcc(c: &[u8; 4]) -> u32 { u32::from_be_bytes(*c) }
@@ -11351,7 +11390,7 @@ impl SceneController {
     /// born at k/rate, its randoms come from SplitMix64(seed, k)) and return the live particles in
     /// WORLD space. `emit` = (world origin, world rotation of the emitter's marker).
     #[allow(clippy::too_many_arguments)]
-    fn simulate_emitter(
+    pub(crate) fn simulate_emitter(
         e: &ParticleEmitterDef, sys: &ParticleSystemDef, def: &ParticleDef, seed: u64, world: &Mat4, marker: (Vec3, glam::Quat),
         t: f32, cam_pos: Vec3, cam_fwd: Vec3, stats: &mut (usize, usize), out: &mut Vec<LiveParticle>, es: &mut EmitState,
         clock: Option<&EventClock>, path: Option<&[(f32, Vec3)]>, ab: [f32; 2],
@@ -11669,7 +11708,7 @@ impl SceneController {
     /// colour in `color`, sprite uv0 in `uv`, second sprite uv in `uv2`, billboard uv + black point +
     /// palette v in `tangent`, the sprite normal in `normal`.
     #[allow(clippy::too_many_arguments)]
-    fn billboard_particle(p: &LiveParticle, def: &ParticleDef, style: i16, local_z: Vec3, local_x: Vec3, local_y: Vec3, cam_pos: Vec3, cam_right: Vec3, cam_up: Vec3, uv_scroll: [f32; 2], t: f32, verts: &mut Vec<MeshVertex>, indices: &mut Vec<u32>) {
+    pub(crate) fn billboard_particle(p: &LiveParticle, def: &ParticleDef, style: i16, local_z: Vec3, local_x: Vec3, local_y: Vec3, cam_pos: Vec3, cam_right: Vec3, cam_up: Vec3, uv_scroll: [f32; 2], t: f32, verts: &mut Vec<MeshVertex>, indices: &mut Vec<u32>) {
         let safe_norm = |v: Vec3, fb: Vec3| if v.length_squared() > 1e-10 { v.normalize() } else { fb };
         let to_p = p.pos - cam_pos;
         let (b0, b1) = match style {
@@ -11906,34 +11945,7 @@ impl SceneController {
             let g_base = self.particle_tex_gamma(d.base_map);
             let g_pal = if d.palette_map != 0 { self.particle_tex_gamma(d.palette_map) } else { false };
             let g_base2 = if d.base_map2 != 0 { self.particle_tex_gamma(d.base_map2) } else { false };
-            let base_v = &base.0;
-            let base2_v = base2.as_ref().map(|x| &x.0).unwrap_or(base_v);
-            let pal_v = pal.as_ref().map(|x| &x.0).unwrap_or(&white);
-            let amap_v = amap.as_ref().map(|x| &x.0).unwrap_or(base_v);
-            let has_alpha_map = amap.is_some();
-            let mut gm = mesh.upload_mesh(
-                device, queue, &b.verts, &b.indices, &[Mat4::IDENTITY], Some(&[[1.0, 1.0, 1.0, 1.0]]),
-                Some(base_v), Some(pal_v), Some(base2_v), Some(amap_v), None, [0.0, 0.0], [1.0, 1.0], [0.0; 4], 0.0, 0.0,
-                [0.0, -1.0],
-                // mat_spec2 = per-second scroll of base_map / base_map2 xform offsets (overlays)
-                [d.scroll_base[0], d.scroll_base[1], d.scroll_base2[0], d.scroll_base2[1]],
-                // bump_xform = [depth_fade_range, black_point_on, palette_shift | alpha_mod, lane 5]
-                [if ev("HMS_PARTICLE_NO_DEPTHFADE").is_ok() { 0.0 } else { d.depth_fade_range }, if d.black_point_on { 1.0 } else { 0.0 }, if d.albedo == 8 { d.alpha_mod } else { d.palette_shift }, 5.0],
-                d.base_xform, d.base2_xform,
-                // env_ctl = [runtime blend enum, fog, self-illum blend, depth_fade mode]
-                [d.blend as f32, if d.fog_on { 1.0 } else { 0.0 }, if d.self_illum_blend() { 1.0 } else { 0.0 }, d.depth_fade_mode as f32],
-                None, false, 0.0,
-                // si_ctl = [gain, has_alpha_map, frame_blend, _]
-                [gain, if has_alpha_map { 1.0 } else { 0.0 }, if d.frame_blend { 1.0 } else { 0.0 }, ev("HMS_PARTICLE_DEBUG").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)],
-                None, None, [0.0; 4], [0.0; 4], None, None,
-                // xbump = self_illum constant colour (w = 1 when authored)
-                d.self_illum,
-                // xctl = [albedo option, gamma(base), gamma(palette), gamma(base2)]
-                [d.albedo as f32, if g_base { 1.0 } else { 0.0 }, if g_pal { 1.0 } else { 0.0 }, if g_base2 { 1.0 } else { 0.0 }],
-                None);
-            gm.set_blend_mode(d.pass_blend());
-            let c = b.verts.iter().fold(Vec3::ZERO, |a, v| a + Vec3::from(v.pos)) / b.verts.len() as f32;
-            gm.set_centroid([c.x, c.y, c.z]);
+            let gm = upload_particle_batch(&b, [Some(&base.0), pal.as_ref().map(|x| &x.0), base2.as_ref().map(|x| &x.0), amap.as_ref().map(|x| &x.0)], &white, [g_base, g_pal, g_base2], gain, mesh, device, queue);
             if diag { eprintln!("PARTICLES batch prt3={key:#x} '{}' particles={} albedo={} blend={} pass={} textures base={:#x} base2={:#x} pal={:#x} alpha={:#x}", d.name, b.count, d.albedo, d.blend, d.pass_blend(), d.base_map, d.base_map2, d.palette_map, d.alpha_map); }
             out.push(gm);
         }

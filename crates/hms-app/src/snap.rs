@@ -703,6 +703,13 @@ pub fn source_faces(
     }
 }
 
+/// The source faces of a fresh copy, from the faces of what it was copied from (same pose). A single
+/// piece's faces take the copy's datum, so they never pass for the original they may snap to.
+pub fn faces_for_copy(mut faces: Vec<Face>, copies: &[u32]) -> Vec<Face> {
+    if let [d] = copies { for f in &mut faces { f.datum = *d; } }
+    faces
+}
+
 /// The model's large planar faces in WORLD space, extracted once per render model and cached.
 pub fn mesh_planes(scene: &dyn ObjectScene, datum: u32, mode_tag: u32, cache: &mut PlaneCache) -> Vec<Face> {
     let Some(o) = scene.object_obb(datum) else { return Vec::new() };

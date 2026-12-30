@@ -56,7 +56,7 @@ pub struct PlacementTable {
 }
 
 /// The renderable object classes (sound scenery / terminals / light volumes carry no model).
-pub const PLACEMENT_TABLES: [PlacementTable; 10] = [
+pub const PLACEMENT_TABLES: [PlacementTable; 11] = [
     PlacementTable { class: *b"scen", placements: 0xB4, palette: 0xC0, stride: 0xB4 },
     PlacementTable { class: *b"bipd", placements: 0xCC, palette: 0xD8, stride: 0x74 },
     PlacementTable { class: *b"vehi", placements: 0xE4, palette: 0xF0, stride: 0xA8 },
@@ -64,6 +64,7 @@ pub const PLACEMENT_TABLES: [PlacementTable; 10] = [
     PlacementTable { class: *b"weap", placements: 0x114, palette: 0x120, stride: 0xA8 },
     PlacementTable { class: *b"mach", placements: 0x138, palette: 0x144, stride: 0x88 },
     PlacementTable { class: *b"ctrl", placements: 0x168, palette: 0x174, stride: 0x78 },
+    PlacementTable { class: *b"ssce", placements: 0x180, palette: 0x18C, stride: 0x70 }, // halo3.dll class table 0x1808B1750
     PlacementTable { class: *b"gint", placements: 0x198, palette: 0x1A4, stride: 0x84 },
     PlacementTable { class: *b"efsc", placements: 0x1B0, palette: 0x1BC, stride: 0x54 },
     PlacementTable { class: *b"bloc", placements: 0x5BC, palette: 0x5C8, stride: 0xB0 },

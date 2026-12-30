@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.8.0 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.0 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -171,9 +171,11 @@ set selection &lt;field&gt; &lt;value&gt;      # every selected object (aliases:
 <tr><td><code>clips</code> (<code>spare_clips</code>)</td><td>0 … 255</td><td>Weapons and grenades only</td></tr>
 <tr><td><code>channel</code> (<code>teleporter_channel</code>)</td><td>0 … 255</td><td>Teleporters only</td></tr>
 <tr><td><code>symmetry</code></td><td><code>both</code> <code>symmetric</code> <code>asymmetric</code></td><td></td></tr>
+<tr><td><code>runtime_min</code> <code>runtime_max</code></td><td>0 … 255</td><td>For every object of the item; maximum 0 = none</td></tr>
+<tr><td><code>rotate</code></td><td><code>on</code> <code>off</code></td><td>One of the item at a time, moving between its places</td></tr>
 <tr><td><code>unique</code></td><td><code>on</code> <code>off</code></td><td>The menu's "unique object"</td></tr>
 <tr><td><code>atstart</code> (<code>placed_at_start</code>)</td><td><code>on</code> <code>off</code></td><td>The menu's "on map at start"</td></tr>
-<tr><td><code>engine</code> (<code>gametypes</code>)</td><td><code>all</code> or a mask 1 … 0x3FF</td><td>Bit n = gametype engine n</td></tr>
+<tr><td><code>engine</code> (<code>gametypes</code>)</td><td><code>all</code>, mode names (<code>slayer,ctf</code>) or a mask 1 … 0x3FF</td><td>Modes the object exists in: <code>ctf slayer oddball koth juggernaut territories assault vip infection</code> (bits 0 to 8)</td></tr>
 <tr><td><code>shape</code>, <code>radius</code> <code>width</code> <code>length</code> <code>top</code> <code>bottom</code></td><td>world units, 0 … 60</td><td>Which sizes exist depends on the shape (sphere radius; cylinder radius, top, bottom; box width, length, top, bottom); <code>b0</code>…<code>b3</code> take the raw 0 … 65535 quanta</td></tr>
 </table></div>
 
@@ -472,7 +474,7 @@ screenshot forge_ground.png 1280x720</code></pre>
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.8.0 source (2026-11-03). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.0 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

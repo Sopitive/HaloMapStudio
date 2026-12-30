@@ -104,6 +104,8 @@ pub fn is_halo3_cache(path: &Path) -> bool { cache_engine(path).is_some() }
 #[derive(Clone, Debug)]
 pub struct TagEntry {
     pub class_idx: i16,
+    /// High half of the tag's datum: a stored reference is `salt << 16 | index`.
+    pub salt: u16,
     pub raw_meta: u32,
     pub name: String,
 }
@@ -274,7 +276,7 @@ impl H3Cache {
             .map(|i| { let b = &d[co + i * 16..co + i * 16 + 4]; [b[3], b[2], b[1], b[0]] })
             .collect();
         let mut tags: Vec<TagEntry> = (0..n_tags as usize)
-            .map(|i| TagEntry { class_idx: d.i16_at(to + i * 8), raw_meta: d.u32_at(to + i * 8 + 4), name: String::new() })
+            .map(|i| TagEntry { class_idx: d.i16_at(to + i * 8), salt: d.u16_at(to + i * 8 + 2), raw_meta: d.u32_at(to + i * 8 + 4), name: String::new() })
             .collect();
         // Tag names: file table (count/ptr/size/index ptr at 32/36/40/44), header-magic relative.
         let fc = d.i32_at(32).max(0) as usize;
@@ -386,6 +388,8 @@ impl H3Cache {
 
     pub fn tag_count(&self) -> usize { self.tags.len() }
     pub fn class_count(&self) -> usize { self.classes.len() }
+    /// The full datum references to this tag carry.
+    pub fn tag_datum(&self, idx: usize) -> u32 { self.tags.get(idx).map_or(u32::MAX, |t| (t.salt as u32) << 16 | idx as u32 & 0xFFFF) }
     pub fn tag_name(&self, idx: usize) -> &str { self.tags.get(idx).map(|t| t.name.as_str()).unwrap_or("") }
     pub fn tag_class(&self, idx: usize) -> Option<[u8; 4]> {
         let t = self.tags.get(idx)?;

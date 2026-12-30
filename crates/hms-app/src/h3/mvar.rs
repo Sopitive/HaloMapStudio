@@ -406,6 +406,59 @@ pub struct H3Variant {
     pub mcc_map_id: Option<[u8; 16]>,
     /// Bit position just past the last field read (the stream's true length).
     pub end_bit: usize,
+    /// Object classes the slot table lists beyond the usual five (machines, controls, effects):
+    /// everything above is stored WITHOUT them. #h3-fixed
+    pub extras: Vec<H3ExtraClass>,
+}
+
+/// An object class a variant lists only so that its records can remove the map's own objects of it.
+/// The game asks the slot table about every class before it creates a scenario object (halo3.dll
+/// `can_place_scenario_object` 0x1800BA27C) but only ever lists five itself. A table with more is
+/// valid as long as the start indices are running totals of the placement counts (0x1800B7D68), so the
+/// classes after an inserted one move up by its count.
+#[derive(Clone, Debug, PartialEq)]
+pub struct H3ExtraClass {
+    pub object_type: u8,
+    /// Placements of the class in the scenario.
+    pub count: u16,
+    /// `slot` counts from the start of the class.
+    pub records: Vec<H3VariantObject>,
+}
+
+/// The classes the game registers itself: vehicle, weapon, equipment, scenery, crate (mask 0x44E).
+fn registered(t: usize) -> bool { t <= 10 && 0x44E >> t & 1 != 0 }
+
+/// Where class `t` goes in a slot table without extras: the start of the next listed class.
+fn insertion_slot(type_start: &[i16; H3_OBJECT_TYPES], nso: usize, t: usize) -> usize {
+    (t + 1..H3_OBJECT_TYPES).find(|&u| registered(u) && type_start[u] >= 0).map_or(nso, |u| type_start[u] as usize)
+}
+
+/// Can the start indices of a table with these classes be stored? A start is 9 bits, one of them "none".
+pub fn extras_storable(type_start: &[i16; H3_OBJECT_TYPES], nso: usize, extras: &[H3ExtraClass]) -> bool {
+    let before = |t: usize| extras.iter().filter(|e| (e.object_type as usize) < t).map(|e| e.count as usize).sum::<usize>();
+    extras.iter().all(|e| insertion_slot(type_start, nso, e.object_type as usize) + before(e.object_type as usize) <= 510)
+        && (0..H3_OBJECT_TYPES).all(|t| type_start[t] < 0 || type_start[t] as usize + before(t) <= 510)
+}
+
+/// Take the extra classes out of a decoded slot table. A table that is not a running total is left as read.
+fn split_extras(type_start: &mut [i16; H3_OBJECT_TYPES], nso: &mut u16, nvo: &mut u16, objects: &mut Vec<H3VariantObject>) -> Vec<H3ExtraClass> {
+    let listed: Vec<usize> = (0..H3_OBJECT_TYPES).filter(|&t| type_start[t] >= 0).collect();
+    let end = |k: usize| listed.get(k + 1).map_or(*nso as i32, |&u| type_start[u] as i32);
+    if *nso == 0 || listed.iter().all(|&t| registered(t)) || (0..listed.len()).any(|k| end(k) < type_start[listed[k]] as i32) { return Vec::new(); }
+    let ranges: Vec<(usize, usize, usize)> = listed.iter().enumerate().filter(|(_, &t)| !registered(t)).map(|(k, &t)| (t, type_start[t] as usize, end(k) as usize)).collect();
+    let mut out: Vec<H3ExtraClass> = ranges.iter().map(|&(t, a, b)| H3ExtraClass { object_type: t as u8, count: (b - a) as u16, records: Vec::new() }).collect();
+    let before = |s: usize| ranges.iter().filter(|r| r.2 <= s).map(|r| r.2 - r.1).sum::<usize>();
+    for mut o in std::mem::take(objects) {
+        match ranges.iter().position(|r| (r.1..r.2).contains(&o.slot)) {
+            Some(k) => { o.slot -= ranges[k].1; out[k].records.push(o); }
+            None => { o.slot -= before(o.slot); objects.push(o); }
+        }
+    }
+    for &t in &listed { if registered(t) { type_start[t] -= before(type_start[t] as usize) as i16; } else { type_start[t] = -1; } }
+    let total: u16 = out.iter().map(|e| e.count).sum();
+    *nso -= total;
+    *nvo = nvo.saturating_sub(total);
+    out
 }
 
 impl H3Variant {
@@ -579,6 +632,13 @@ fn read_axes(r: &mut Bits) -> (Vec3, Vec3, bool, u32, u8) {
 
 /// Decode the `mvar` chunk body (content header + map variant).
 pub fn parse_h3_payload(body: &[u8]) -> Result<H3Variant> {
+    let mut v = parse_h3_payload_as_stored(body)?;
+    v.extras = split_extras(&mut v.type_start, &mut v.num_scenario_objects, &mut v.num_variant_objects, &mut v.objects);
+    Ok(v)
+}
+
+/// The same with the slot table exactly as the game sees it.
+pub fn parse_h3_payload_as_stored(body: &[u8]) -> Result<H3Variant> {
     let mut r = Bits::new(body);
     let header = parse_content_header(&mut r);
     let version = r.u8() as u16;
@@ -647,7 +707,7 @@ pub fn parse_h3_payload(body: &[u8]) -> Result<H3Variant> {
     }
     let mcc_map_id = (version >= H3_VARIANT_VERSION_MCC).then(|| { let mut g = [0u8; 16]; for b in g.iter_mut() { *b = r.u8(); } g });
     if r.overrun() { bail!("stream overrun: {} bits read of {}", r.pos, body.len() * 8); }
-    Ok(H3Variant { header, chunk_major: H3_MVAR_CHUNK_VERSION, chunk_minor: 0, version, checksum, num_scenario_objects, num_variant_objects,
+    Ok(H3Variant { extras: Vec::new(), header, chunk_major: H3_MVAR_CHUNK_VERSION, chunk_minor: 0, version, checksum, num_scenario_objects, num_variant_objects,
         num_quotas, map_id, built_in, bounds, game_engine_subtype, maximum_budget, spent_budget, objects, type_start, quotas, mcc_map_id, end_bit: r.pos })
 }
 
@@ -727,11 +787,35 @@ pub fn encode_h3_payload(v: &H3Variant, objects: &[H3VariantObject], edits: Opti
     let mut slots: Vec<&H3VariantObject> = objects.iter().collect();
     slots.sort_by_key(|o| o.slot);
     for pair in slots.windows(2) { if pair[0].slot == pair[1].slot { bail!("two objects in slot {}", pair[0].slot); } }
-    let nvar = slots.last().map_or(0, |o| o.slot + 1).max(v.num_variant_objects as usize);
+    // the extra classes back in: each moves the slots after its place up by its count
+    let mut extras: Vec<&H3ExtraClass> = v.extras.iter().collect();
+    extras.sort_by_key(|e| e.object_type);
+    let nso = v.num_scenario_objects as usize;
+    let added: usize = extras.iter().map(|e| e.count as usize).sum();
+    let mut type_start = v.type_start;
+    let mut moved: Vec<H3VariantObject> = Vec::new();
+    if !extras.is_empty() {
+        if !extras_storable(&v.type_start, nso, &v.extras) { bail!("the slot table has no room for the map's machines / effects"); }
+        let at: Vec<(usize, usize)> = extras.iter().map(|e| (insertion_slot(&v.type_start, nso, e.object_type as usize), e.count as usize)).collect();
+        for (t, s) in type_start.iter_mut().enumerate().filter(|(t, s)| registered(*t) && **s >= 0) {
+            *s += extras.iter().filter(|e| (e.object_type as usize) < t).map(|e| e.count as i16).sum::<i16>();
+        }
+        moved.extend(slots.iter().map(|o| { let mut o = (*o).clone(); o.slot += at.iter().filter(|(p, _)| *p <= o.slot).map(|(_, n)| n).sum::<usize>(); o }));
+        let mut before = 0;
+        for (e, (p, n)) in extras.iter().zip(&at) {
+            type_start[e.object_type as usize] = (p + before) as i16;
+            moved.extend(e.records.iter().map(|r| { let mut r = r.clone(); r.slot += p + before; r }));
+            before += n;
+        }
+        moved.sort_by_key(|o| o.slot);
+    }
+    let base_end = slots.last().map_or(0, |o| o.slot + 1).max(v.num_variant_objects as usize);
+    let slots: Vec<&H3VariantObject> = if extras.is_empty() { slots } else { moved.iter().collect() };
+    let nvar = base_end + added;
     if nvar > H3_SLOTS { bail!("{nvar} object slots (the map variant holds {H3_SLOTS})"); }
     w.u8(v.version as u8);
     w.u32(v.checksum);
-    w.bits(10, v.num_scenario_objects as u64);
+    w.bits(10, (nso + added) as u64);
     w.bits(10, nvar as u64);
     w.bits(9, v.quotas.len() as u64);
     w.u32(v.map_id);
@@ -763,7 +847,7 @@ pub fn encode_h3_payload(v: &H3Variant, objects: &[H3VariantObject], edits: Opti
         let n = match o.boundary_shape { 1 => 1, 2 => 3, 3 => 4, _ => 0 };
         for k in 0..n { w.u16(o.boundary_q[k]); }
     }
-    for t in v.type_start { w.bits(9, (t as i32 + 1) as u64 & 0x1FF); }
+    for t in type_start { w.bits(9, (t as i32 + 1) as u64 & 0x1FF); }
     for q in &v.quotas {
         w.u32(q.definition);
         w.u8(q.minimum);
@@ -898,7 +982,7 @@ pub fn quota_entry(c: &H3Cache, q: &H3Quota) -> Option<(usize, Option<(i32, f32)
     match q.source()? {
         QuotaSource::Sandbox(b) => {
             let (n, o) = c.block(sm + SANDBOX_PALETTES[b])?;
-            if q.index() >= n { return None; }
+            if q.index() >= n { return Some((palette_ref(c, o, SANDBOX_ELEM, q.index() as u16 as i16)?, None)); }
             let e = o + q.index() * SANDBOX_ELEM;
             let (_, t) = c.tag_ref(e)?;
             Some((t, Some((d.i32_at(e + SANDBOX_OFF_MAX), d.f32_at(e + SANDBOX_OFF_PRICE)))))
@@ -924,9 +1008,13 @@ pub fn scenario_palette(c: &H3Cache, scnr: usize, kind: u32) -> Option<(usize, u
 /// The object tag at `index` from a scenario palette's base, as the game reads it: a SIGNED index
 /// with no comparison against the palette's count (halo3.dll sub_1800B7598). Outside the palette
 /// only a genuine object reference counts: its stored class must be the class of the tag it names.
-pub fn scenario_palette_ref(c: &H3Cache, base: usize, index: i16) -> Option<usize> {
+pub fn scenario_palette_ref(c: &H3Cache, base: usize, index: i16) -> Option<usize> { palette_ref(c, base, super::objects::PALETTE_ELEM, index) }
+
+/// `scenario_palette_ref` for any palette: the Forge palettes (kinds 1..=7) are read the same way
+/// with their own element size, `SANDBOX_ELEM`.
+pub fn palette_ref(c: &H3Cache, base: usize, elem: usize, index: i16) -> Option<usize> {
     if index == -1 { return None; }
-    let off = base.checked_add_signed(index as isize * super::objects::PALETTE_ELEM as isize)?;
+    let off = base.checked_add_signed(index as isize * elem as isize)?;
     if off + super::objects::PALETTE_ELEM > c.data().len() { return None; }
     let (class, tag) = c.tag_ref(off)?;
     (c.tag_class(tag) == Some(class) && OBJECT_CLASSES.iter().any(|k| **k == class)).then_some(tag)
@@ -940,6 +1028,8 @@ pub fn quota_tag(c: &H3Cache, q: &H3Quota) -> Option<usize> { quota_entry(c, q).
 pub fn resolve_placed(c: &H3Cache, v: &H3Variant) -> (Vec<(usize, Mat4, usize)>, usize) {
     let mut out = Vec::new();
     let mut unresolved = 0usize;
+    let standing = super::link::in_world(c, v); // #h3-link
+    let v = standing.as_ref().unwrap_or(v);
     for o in v.placed() {
         match v.quota_of(o).and_then(|q| quota_tag(c, q)) {
             Some(t) => out.push((t, o.matrix(), o.slot)),
@@ -1236,6 +1326,42 @@ mod tests {
                     c.tag_ref(o + idx * super::super::objects::PALETTE_ELEM).map(|(_, tg)| format!("{}[{idx}]={}", String::from_utf8_lossy(&t.class), c.tag_name(tg).rsplit('\\').next().unwrap_or("")))
                 }).collect();
                 eprintln!("  kind {kind} idx {idx} (max {} placed {} price {}): {}", q.maximum_allowed, q.placed_on_map, q.price, cands.join(" | "));
+            }
+        }
+    }
+
+    /// Probe (print-only, #[ignore]): everything in the variants named by HMS_H3_FILES (':'
+    /// separated) that a load could trip over: ids, sizes, quotas, flags, parents, bounds.
+    #[test]
+    #[ignore]
+    fn variant_file_probe() {
+        for f in std::env::var("HMS_H3_FILES").unwrap_or_default().split(':').filter(|f| !f.is_empty()) {
+            let f = Path::new(f);
+            let len = std::fs::metadata(f).map_or(0, |m| m.len());
+            let v = match parse_h3_variant(f) { Ok(v) => v, Err(e) => { eprintln!("FILE {} PARSE ERROR {e}", f.display()); continue } };
+            eprintln!("FILE {} {len} bytes '{}' map {} v{} ck {:08x} scn {} var {} quotas {} subtype {} budget {}/{} mcc {:02x?} bounds {:?}", f.display(), v.header.name, v.map_id, v.version, v.checksum,
+                v.num_scenario_objects, v.num_variant_objects, v.quotas.len(), v.game_engine_subtype, v.spent_budget, v.maximum_budget, v.mcc_map_id, v.bounds);
+            eprintln!("  header {:?}", v.header);
+            eprintln!("  type starts {:?}", v.type_start);
+            let map = super::super::cache::installed_caches().into_iter().find(|p| crate::mapcat::read_map_id(p) == Some(v.map_id));
+            if let Some(m) = &map {
+                let r = super::super::scene::load_map_with_variant(&m.to_string_lossy(), Some(f));
+                eprintln!("  LOAD on {}: {}", m.display(), r.as_ref().map_or_else(|e| format!("FAILED {e:#}"), |l| format!("ok, scenario_owned {}", l.scenario_owned)));
+            }
+            let c = map.and_then(|p| H3Cache::open(&p).ok());
+            let Some(c) = c else { eprintln!("  NO MAP for id {}", v.map_id); continue };
+            let set = super::super::edit::variant_to_editor(&c, &super::super::palette::palette(&c), &v);
+            eprintln!("  EDITOR {} placed in the file, {} of them editable, {} kept records", v.placed().count(), v.placed().filter(|o| set.src.values().any(|r| r.slot == o.slot)).count(), set.kept.len());
+            for (i, q) in v.quotas.iter().enumerate() {
+                let n = v.placed().filter(|o| o.quota == i as i32).count();
+                if n == 0 && q.placed_on_map == 0 { continue; }
+                let t = quota_tag(&c, q);
+                eprintln!("  Q{i} def {:#x} min {} max {} placed {}/{n} allowed {} {} {}", q.definition, q.minimum, q.maximum, q.placed_on_map, q.maximum_allowed,
+                    t.map_or("????".into(), |t| c.tag_class(t).map_or("?".into(), |k| String::from_utf8_lossy(k.as_ref()).into_owned())), t.map_or("UNRESOLVED", |t| c.tag_name(t)));
+            }
+            for o in &v.objects {
+                if o.quota < 0 && !o.placed && o.flags & !0x9 == 0 { continue; }
+                eprintln!("  S{} fl {:#x} q{} par {:x?} pos {:.2?} ty {} mp {:#x} eng {:#x} st {} t {} team {} shape {} {:.1?}", o.slot, o.flags, o.quota, o.parent, o.pos, o.object_type, o.mp_flags, o.game_engine_flags, o.shared_storage, o.spawn_time, o.team, o.boundary_shape, o.boundary);
             }
         }
     }
