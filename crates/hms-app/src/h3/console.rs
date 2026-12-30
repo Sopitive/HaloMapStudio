@@ -16,10 +16,11 @@
 //!         length, top, bottom
 //!
 //! Version 12 names a quota by the 360 map's tag datum; version 13 (MCC) by palette position. The
-//! ORDER is the palette's in both, and the checksum pins the palette, so `PALETTES` (read from MCC's
-//! shipped variants) turns one into the other. An unlisted checksum is refused, not guessed at.
+//! ORDER is the palette's in both, so `PALETTES` (read from MCC's shipped variants) turns one into the
+//! other. A variant whose palette is not in it is refused, not guessed at. Version 12 also exists in
+//! the packed `mvar` form (files other tools converted): there only the definitions differ.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use glam::Vec3;
 
 use super::mvar::*;
@@ -28,58 +29,86 @@ use super::mvar::*;
 const CHUNK_SIZE: usize = 0xE0A0;
 const SLOT: usize = 0x54;
 
-/// (map id, palette checksum, quota definitions in order as (first, count) runs).
+/// (map id, palette checksum, `price_list` of the palette, quota definitions in order as (first,
+/// count) runs), the usual order of a map's own objects past the palette first.
 #[rustfmt::skip]
-const PALETTES: &[(u32, u32, &[(u32, u32)])] = &[
-    (30, 0x3844B018, &[(0x10000, 5), (0x20000, 25), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80017, 1), (0xC0020, 10)]),
-    (30, 0xA9494AE8, &[(0x10000, 5), (0x20000, 18), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80017, 1), (0xC0020, 10)]),
-    (31, 0x27B01475, &[(0x10000, 5), (0x20000, 27), (0x30000, 16), (0x40000, 70), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80009, 1), (0xC0013, 1), (0xC0015, 1)]),
-    (300, 0x62C9F673, &[(0x10000, 3), (0x20000, 22), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000D, 1), (0xC000E, 1), (0xC0010, 1), (0xC001A, 10)]),
-    (310, 0xC9786BEC, &[(0x10000, 8), (0x20000, 22), (0x30000, 15), (0x40000, 31), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80014, 1), (0xC0015, 1), (0xC0034, 10)]),
-    (320, 0xBD822912, &[(0x10000, 1), (0x20000, 23), (0x30000, 15), (0x40000, 17), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80016, 1), (0xC0021, 1), (0xC0029, 10)]),
-    (330, 0x0F13C989, &[(0x10000, 5), (0x20000, 21), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000B, 1), (0xC000D, 10)]),
-    (340, 0xF1A889B8, &[(0x10000, 8), (0x20000, 18), (0x30000, 15), (0x40000, 15), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80019, 1), (0xC0009, 1), (0xC000B, 1), (0xC0011, 1), (0xC0021, 10)]),
-    (340, 0xF2697AA7, &[(0x10000, 8), (0x20000, 18), (0x30000, 15), (0x40000, 15), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80019, 1), (0xC0009, 1), (0xC000B, 1), (0xC0011, 1), (0xC0021, 10)]),
-    (350, 0x102B6C7A, &[(0x10000, 1), (0x20000, 23), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80016, 1), (0xC002C, 10)]),
-    (350, 0xF2697AA7, &[(0x10000, 1), (0x20000, 23), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80016, 1), (0xC002C, 10)]),
-    (360, 0xBF08D3D8, &[(0x10000, 5), (0x20000, 23), (0x30000, 15), (0x40000, 11), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90001, 1), (0x80015, 1), (0xC0012, 1), (0xC001B, 10)]),
-    (380, 0x5490CC8F, &[(0x10000, 2), (0x20000, 22), (0x30000, 15), (0x40000, 19), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80015, 1), (0xC001C, 10)]),
-    (390, 0x17EA5C32, &[(0x10000, 2), (0x20000, 21), (0x30000, 15), (0x40000, 23), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90000, 2), (0x80022, 1), (0xC001C, 1), (0xC000E, 1), (0xC0028, 1), (0xC002A, 10)]),
-    (400, 0x0DA53B94, &[(0x10000, 10), (0x20000, 22), (0x30000, 14), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90000, 1), (0x90008, 1), (0x80018, 1), (0xC0025, 10)]),
-    (400, 0x3375A6F1, &[(0x10000, 10), (0x20000, 18), (0x30000, 14), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90000, 1), (0x90008, 1), (0x80018, 1), (0xC0025, 10)]),
-    (410, 0x23ADA720, &[(0x10000, 7), (0x20000, 23), (0x30000, 15), (0x40000, 30), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80012, 1), (0xC0022, 10)]),
-    (440, 0x42DDA844, &[(0x10000, 4), (0x20000, 27), (0x30000, 15), (0x40000, 29), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90004, 1), (0xA000D, 1), (0x8000D, 1), (0xC0016, 10)]),
-    (440, 0xBCAFBE41, &[(0x10000, 4), (0x20000, 23), (0x30000, 15), (0x40000, 29), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90004, 1), (0xA000D, 1), (0x8000D, 1), (0xC0016, 10)]),
-    (470, 0x1CC05515, &[(0x10000, 9), (0x20000, 23), (0x30000, 15), (0x40000, 28), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80010, 1), (0xC001D, 10)]),
-    (470, 0x9CD05A78, &[(0x10000, 16), (0x20000, 24), (0x30000, 17), (0x40000, 60), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80010, 1), (0xC001D, 10)]),
-    (480, 0x16C1599C, &[(0x10000, 11), (0x20000, 26), (0x30000, 17), (0x40000, 67), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
-    (480, 0x65DC145C, &[(0x10000, 6), (0x20000, 23), (0x30000, 15), (0x40000, 35), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
-    (480, 0x79DE9994, &[(0x10000, 11), (0x20000, 26), (0x30000, 17), (0x40000, 67), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
-    (480, 0xC0796B00, &[(0x10000, 11), (0x20000, 26), (0x30000, 17), (0x40000, 67), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
-    (480, 0xF2697AA7, &[(0x10000, 6), (0x20000, 23), (0x30000, 15), (0x40000, 35), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
-    (490, 0x55478205, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0012, 1), (0x8000E, 1), (0xC0012, 10)]),
-    (500, 0xF025A6FA, &[(0x10000, 2), (0x20000, 24), (0x30000, 15), (0x40000, 25), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0012, 1), (0x80001, 1), (0xC0013, 1), (0xC0015, 1), (0xC0014, 1), (0xC0016, 7)]),
-    (520, 0x31DA07AB, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 30), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0011, 10), (0xC001C, 1)]),
-    (520, 0xF2697AA7, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 30), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0011, 10), (0xC001C, 1)]),
-    (580, 0x2B6B853E, &[(0x10000, 6), (0x20000, 26), (0x30000, 15), (0x40000, 28), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80013, 1), (0xC0014, 10)]),
-    (580, 0xF1197F82, &[(0x10000, 6), (0x20000, 20), (0x30000, 15), (0x40000, 28), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80013, 1), (0xC0014, 10)]),
-    (590, 0x2915FE0F, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 30), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80012, 1), (0xC0014, 10)]),
-    (600, 0xA468CD10, &[(0x10000, 2), (0x20000, 24), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000A, 1), (0xC000E, 10)]),
-    (703, 0x43B0550F, &[(0x10000, 5), (0x20000, 27), (0x30000, 15), (0x40000, 43), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000B, 1), (0xC000C, 1), (0xC000B, 1), (0xC000D, 1), (0xC000A, 1)]),
-    (706, 0x5FA1851B, &[(0x10000, 5), (0x20000, 28), (0x30000, 17), (0x40000, 42), (0x50000, 3), (0x70000, 18), (0x60000, 9), (0x80013, 1), (0xC000D, 1), (0xC000F, 1)]),
-    (720, 0x6B465319, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 18), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0012, 1), (0x80012, 1), (0xC000D, 10)]),
-    (730, 0x06E51BE7, &[(0x10000, 16), (0x20000, 24), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
-    (730, 0x510B9536, &[(0x10000, 16), (0x20000, 27), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
-    (730, 0x59A2A65C, &[(0x10000, 11), (0x20000, 24), (0x30000, 15), (0x40000, 64), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
-    (730, 0x8A039737, &[(0x10000, 16), (0x20000, 27), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
-    (730, 0xA688EA39, &[(0x10000, 16), (0x20000, 27), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
-    (740, 0x6616ACC9, &[(0x10000, 2), (0x20000, 24), (0x30000, 15), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0011, 1), (0x80011, 1), (0xC000C, 10)]),
+const PALETTES: &[(u32, u32, u32, &[(u32, u32)])] = &[
+    (30, 0x3844B018, 0xD44CAF1F, &[(0x10000, 5), (0x20000, 25), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80017, 1), (0xC0020, 10)]),
+    (30, 0xA9494AE8, 0xE736CFFB, &[(0x10000, 5), (0x20000, 18), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80017, 1), (0xC0020, 10)]),
+    (30, 0xA9494AE8, 0xE736CFFB, &[(0x10000, 5), (0x20000, 18), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80017, 1), (0xC0020, 10), (0xA002D, 1)]),
+    (30, 0xA9494AE8, 0xE736CFFB, &[(0x10000, 5), (0x20000, 18), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80017, 1), (0xC0020, 10), (0xA002D, 1), (0x7073A, 1), (0x803A7, 1)]),
+    (31, 0x27B01475, 0xF7A7E973, &[(0x10000, 5), (0x20000, 27), (0x30000, 16), (0x40000, 70), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80009, 1), (0xC0013, 1), (0xC0015, 1)]),
+    (300, 0x62C9F673, 0x383B86B0, &[(0x10000, 3), (0x20000, 22), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000D, 1), (0xC000E, 1), (0xC0010, 1), (0xC001A, 10)]),
+    (310, 0xC9786BEC, 0x3918153A, &[(0x10000, 8), (0x20000, 22), (0x30000, 15), (0x40000, 31), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80014, 1), (0xC0015, 1), (0xC0034, 10)]),
+    (320, 0xBD822912, 0x64FB438B, &[(0x10000, 1), (0x20000, 23), (0x30000, 15), (0x40000, 17), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80016, 1), (0xC0021, 1), (0xC0029, 10)]),
+    (320, 0xBD822912, 0x64FB438B, &[(0x10000, 1), (0x20000, 23), (0x30000, 15), (0x40000, 17), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80016, 1), (0xC0021, 1), (0xC0029, 10), (0x80010, 6), (0x90001, 1), (0xB0006, 1), (0xC0001, 1), (0xC0003, 2), (0x8FBDB, 1)]),
+    (330, 0x0F13C989, 0xEA69AE61, &[(0x10000, 5), (0x20000, 21), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000B, 1), (0xC000D, 10)]),
+    (340, 0xF1A889B8, 0xC7AF79E8, &[(0x10000, 8), (0x20000, 18), (0x30000, 15), (0x40000, 15), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80019, 1), (0xC0009, 1), (0xC000B, 1), (0xC0011, 1), (0xC0021, 10)]),
+    (340, 0xF1A889B8, 0xC7AF79E8, &[(0x10000, 8), (0x20000, 18), (0x30000, 15), (0x40000, 15), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80019, 1), (0xC0009, 1), (0xC000B, 1), (0xC0011, 1), (0xC0021, 10), (0x8000A, 1), (0x80013, 1), (0xC0004, 2), (0xC000D, 1), (0xC0018, 2), (0xC001C, 1), (0xA0AA7, 1), (0xA0AAA, 1), (0xA0AA9, 1), (0xA0232, 1), (0xA0231, 1), (0xA022A, 1), (0xA0234, 1)]),
+    (350, 0x102B6C7A, 0x5ADC9F2D, &[(0x10000, 1), (0x20000, 23), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80016, 1), (0xC002C, 10)]),
+    (350, 0x102B6C7A, 0x5ADC9F2D, &[(0x10000, 1), (0x20000, 23), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80016, 1), (0xC002C, 10), (0xA0150, 3), (0xA0139, 1)]),
+    (360, 0xBF08D3D8, 0xB6425F56, &[(0x10000, 5), (0x20000, 23), (0x30000, 15), (0x40000, 11), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90001, 1), (0x80015, 1), (0xC0012, 1), (0xC001B, 10)]),
+    (380, 0x5490CC8F, 0x4895E638, &[(0x10000, 2), (0x20000, 22), (0x30000, 15), (0x40000, 19), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80015, 1), (0xC001C, 10)]),
+    (390, 0x17EA5C32, 0xFACDC532, &[(0x10000, 2), (0x20000, 21), (0x30000, 15), (0x40000, 23), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90000, 2), (0x80022, 1), (0xC001C, 1), (0xC000E, 1), (0xC0028, 1), (0xC002A, 10)]),
+    (400, 0x0DA53B94, 0x9CE11A36, &[(0x10000, 10), (0x20000, 22), (0x30000, 14), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90000, 1), (0x90008, 1), (0x80018, 1), (0xC0025, 10)]),
+    (400, 0x3375A6F1, 0xBFC00F66, &[(0x10000, 10), (0x20000, 18), (0x30000, 14), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90000, 1), (0x90008, 1), (0x80018, 1), (0xC0025, 10)]),
+    (400, 0x3375A6F1, 0xBFC00F66, &[(0x10000, 10), (0x20000, 18), (0x30000, 14), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90008, 1), (0x80018, 1), (0xC0025, 10)]),
+    (400, 0x3375A6F1, 0xBFC00F66, &[(0x10000, 10), (0x20000, 18), (0x30000, 14), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90000, 1), (0x90008, 1), (0x8000D, 2), (0x80011, 1), (0x80010, 1), (0x80012, 1), (0x8000F, 1), (0x80014, 1), (0x80017, 1), (0x80013, 1), (0x80016, 1), (0x80018, 1), (0x8001A, 4), (0x8001F, 1), (0x80021, 2), (0xC000F, 1), (0xC0025, 11)]),
+    (410, 0x23ADA720, 0x99049084, &[(0x10000, 7), (0x20000, 23), (0x30000, 15), (0x40000, 30), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80012, 1), (0xC0022, 10)]),
+    (440, 0x42DDA844, 0xD97F3360, &[(0x10000, 4), (0x20000, 27), (0x30000, 15), (0x40000, 29), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90004, 1), (0xA000D, 1), (0x8000D, 1), (0xC0016, 10)]),
+    (440, 0xBCAFBE41, 0x1069A130, &[(0x10000, 4), (0x20000, 23), (0x30000, 15), (0x40000, 29), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90004, 1), (0xA000D, 1), (0x8000D, 1), (0xC0016, 10)]),
+    (470, 0x1CC05515, 0xD24C4423, &[(0x10000, 9), (0x20000, 23), (0x30000, 15), (0x40000, 28), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80010, 1), (0xC001D, 10)]),
+    (470, 0x9CD05A78, 0xBD083C18, &[(0x10000, 16), (0x20000, 24), (0x30000, 17), (0x40000, 60), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80010, 1), (0xC001D, 10)]),
+    (480, 0x16C1599C, 0x8DBABDD8, &[(0x10000, 11), (0x20000, 26), (0x30000, 17), (0x40000, 67), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
+    (480, 0x65DC145C, 0x169C79EE, &[(0x10000, 6), (0x20000, 23), (0x30000, 15), (0x40000, 35), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
+    (480, 0x79DE9994, 0x8DBABDD8, &[(0x10000, 11), (0x20000, 26), (0x30000, 17), (0x40000, 67), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
+    (480, 0xC0796B00, 0x8DBABDD8, &[(0x10000, 11), (0x20000, 26), (0x30000, 17), (0x40000, 67), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0023, 10)]),
+    (490, 0x55478205, 0xE9446830, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 21), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0012, 1), (0x8000E, 1), (0xC0012, 10)]),
+    (500, 0xF025A6FA, 0x080BB536, &[(0x10000, 2), (0x20000, 24), (0x30000, 15), (0x40000, 25), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0012, 1), (0x80001, 1), (0xC0013, 1), (0xC0015, 1), (0xC0014, 1), (0xC0016, 7)]),
+    (520, 0x31DA07AB, 0x91120966, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 30), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80001, 1), (0xC0011, 10), (0xC001C, 1)]),
+    (580, 0x2B6B853E, 0xA65526A0, &[(0x10000, 6), (0x20000, 26), (0x30000, 15), (0x40000, 28), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80013, 1), (0xC0014, 10)]),
+    (580, 0xF1197F82, 0xB2401208, &[(0x10000, 6), (0x20000, 20), (0x30000, 15), (0x40000, 28), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80013, 1), (0xC0014, 10)]),
+    (590, 0x2915FE0F, 0xE8DB1556, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 30), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x80012, 1), (0xC0014, 10)]),
+    (600, 0xA468CD10, 0x72E8B95A, &[(0x10000, 2), (0x20000, 24), (0x30000, 15), (0x40000, 20), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000A, 1), (0xC000E, 10)]),
+    (703, 0x43B0550F, 0xAD791A25, &[(0x10000, 5), (0x20000, 27), (0x30000, 15), (0x40000, 43), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x8000B, 1), (0xC000C, 1), (0xC000B, 1), (0xC000D, 1), (0xC000A, 1)]),
+    (706, 0x5FA1851B, 0xA5BB725C, &[(0x10000, 5), (0x20000, 28), (0x30000, 17), (0x40000, 42), (0x50000, 3), (0x70000, 18), (0x60000, 9), (0x80013, 1), (0xC000D, 1), (0xC000F, 1)]),
+    (720, 0x6B465319, 0xB965B7EC, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 18), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0012, 1), (0x80012, 1), (0xC000D, 10)]),
+    (720, 0x6B465319, 0xB965B7EC, &[(0x10000, 2), (0x20000, 23), (0x30000, 15), (0x40000, 18), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0012, 1), (0x8000F, 6), (0x80019, 1), (0xC0018, 1), (0xC000D, 11)]),
+    (730, 0x06E51BE7, 0x7E0A71BE, &[(0x10000, 16), (0x20000, 24), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
+    (730, 0x510B9536, 0x0062BF8E, &[(0x10000, 16), (0x20000, 27), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
+    (730, 0x59A2A65C, 0x28B2EDCE, &[(0x10000, 11), (0x20000, 24), (0x30000, 15), (0x40000, 64), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
+    (730, 0x59A2A65C, 0x28B2EDCE, &[(0x10000, 11), (0x20000, 24), (0x30000, 15), (0x40000, 64), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10), (0xC0047, 1), (0xAF82B, 1), (0x1000B, 1)]),
+    (730, 0x59A2A65C, 0x28B2EDCE, &[(0x10000, 11), (0x20000, 24), (0x30000, 15), (0x40000, 64), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10), (0xC000A, 1), (0xC0012, 1), (0xC0047, 1), (0xB01A6, 1), (0xA00C8, 1)]),
+    (730, 0x8A039737, 0x0062BF8E, &[(0x10000, 16), (0x20000, 27), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
+    (730, 0xA688EA39, 0x0062BF8E, &[(0x10000, 16), (0x20000, 27), (0x30000, 17), (0x40000, 85), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0x90005, 1), (0xA0011, 1), (0x80014, 1), (0x80001, 1), (0xC0045, 1), (0xC0019, 10)]),
+    (740, 0x6616ACC9, 0x6B3F48FA, &[(0x10000, 2), (0x20000, 24), (0x30000, 15), (0x40000, 22), (0x50000, 3), (0x70000, 19), (0x60000, 9), (0xA0011, 1), (0x80011, 1), (0xC000C, 10)]),
 ];
 
-/// The definitions of a palette's quotas, in quota order.
-fn definitions(map_id: u32, checksum: u32) -> Option<Vec<u32>> {
-    let (_, _, runs) = PALETTES.iter().find(|p| p.0 == map_id && p.1 == checksum)?;
-    Some(runs.iter().flat_map(|&(first, n)| first..first + n).collect())
+/// FNV-1a over the maximum and price of a palette's quotas.
+fn price_list<'a>(quotas: impl Iterator<Item = &'a H3Quota>) -> u32 {
+    quotas.fold(0x811C_9DC5, |h, q| std::iter::once(q.maximum_allowed).chain(q.price.to_bits().to_be_bytes()).fold(h, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)))
+}
+
+/// Give a version 12 variant's quotas MCC's definitions, and the version that goes with them. The
+/// palette is the one with the variant's checksum, or else the map's whose maximums and prices are
+/// the variant's, all of them in order: many files carry `F2697AA7`, a placeholder (left out; MCC's
+/// own variants have it on four maps, with those maps' ordinary palettes).
+fn translate(v: &mut H3Variant) -> Result<()> {
+    let sandbox = |runs: &[(u32, u32)]| runs.iter().take_while(|r| r.0 >> 16 <= 7).map(|r| r.1 as usize).sum::<usize>();
+    let total = |runs: &[(u32, u32)]| runs.iter().map(|r| r.1 as usize).sum::<usize>();
+    if !v.quotas.is_empty() {
+        let fits = |by_checksum: bool| PALETTES.iter().filter(|p| p.0 == v.map_id && v.quotas.len() >= sandbox(p.3)
+            && if by_checksum { p.1 == v.checksum } else { p.2 == price_list(v.quotas[..sandbox(p.3)].iter()) }).collect::<Vec<_>>();
+        let mut found = fits(true);
+        if found.is_empty() { found = fits(false); }
+        let Some(p) = found.iter().find(|p| total(p.3) == v.quotas.len()).or(found.first()) else {
+            bail!("this Xbox 360 variant was made for a version of map {} (object list {:08X}) that MCC does not have", v.map_id, v.checksum);
+        };
+        let mut defs = p.3.iter().flat_map(|&(first, n)| first..first + n);
+        for q in v.quotas.iter_mut() { q.definition = defs.next().unwrap_or(u32::MAX); }
+    }
+    v.version = H3_VARIANT_VERSION;
+    Ok(())
 }
 
 struct Mem<'a>(&'a [u8]);
@@ -111,9 +140,6 @@ fn read_image(chunk: &[u8]) -> Result<H3Variant> {
     let (map_id, checksum) = (m.u32(0x100), m.u32(0x12C));
     let bounds: [f32; 6] = std::array::from_fn(|k| m.f32(0x104 + 4 * k));
     if !bounds.iter().all(|v| v.is_finite()) { bail!("world bounds {bounds:?} are not finite"); }
-    let defs = if nq == 0 { Vec::new() } else {
-        definitions(map_id, checksum).ok_or_else(|| anyhow!("this Xbox 360 variant was made for a version of map {map_id} (object list {checksum:08X}) that MCC does not have"))?
-    };
     let header = H3ContentHeader {
         unique_id: m.u64(0), name: m.wstr(8, 16), description: m.cstr(0x28, 128), author: m.cstr(0xA8, 16),
         file_type: m.u32(0xB8) as i32, author_is_online: m.u8(0xBC) != 0, author_xuid: m.u64(0xC0), size_bytes: m.u64(0xC8), date: m.u64(0xD0),
@@ -147,17 +173,25 @@ fn read_image(chunk: &[u8]) -> Result<H3Variant> {
     }
     let quotas = (0..nq as usize).map(|k| {
         let e = 0xD34C + 12 * k;
-        H3Quota { definition: defs.get(k).copied().unwrap_or(u32::MAX), minimum: m.u8(e + 4), maximum: m.u8(e + 5), placed_on_map: m.u8(e + 6), maximum_allowed: m.u8(e + 7), price: m.f32(e + 8) }
+        H3Quota { definition: m.u32(e), minimum: m.u8(e + 4), maximum: m.u8(e + 5), placed_on_map: m.u8(e + 6), maximum_allowed: m.u8(e + 7), price: m.f32(e + 8) }
     }).collect();
-    Ok(H3Variant { extras: Vec::new(), header, chunk_major: H3_MVAR_CHUNK_VERSION, chunk_minor: 1, version: H3_VARIANT_VERSION, checksum,
+    let mut v = H3Variant { extras: Vec::new(), header, chunk_major: H3_MVAR_CHUNK_VERSION, chunk_minor: 1, version: H3_VARIANT_VERSION, checksum,
         num_scenario_objects: nso, num_variant_objects: nvo, num_quotas: nq, map_id, built_in: m.u8(0x129) != 0, bounds, game_engine_subtype: m.u32(0x11C),
         maximum_budget: m.f32(0x120), spent_budget: m.f32(0x124), objects, type_start: std::array::from_fn(|k| m.u16(0xD330 + 2 * k) as i16), quotas,
-        mcc_map_id: None, end_bit: 0 })
+        mcc_map_id: None, end_bit: 0 };
+    translate(&mut v)?;
+    Ok(v)
 }
 
 /// An (unzipped) Xbox 360 variant file as the file MCC would have: `_blf`, `athr`, packed `mvar`,
 /// `_eof`. None when `data` is anything else.
 pub fn to_mcc(data: &[u8]) -> Option<Result<Vec<u8>>> {
+    // packed already, but still version 12: only the quotas' definitions are the 360's
+    if let Some((body, H3_MVAR_CHUNK_VERSION, _)) = blf_h3_mvar_chunk(data) {
+        let mut v = parse_h3_payload_as_stored(body).ok()?;
+        if v.version != 12 { return None; }
+        return Some(translate(&mut v).and_then(|()| rebuild_h3_file(data, &v, &v.objects, None)));
+    }
     let mut at = 0;
     loop {
         let head = data.get(at..at + 12)?;
@@ -272,11 +306,36 @@ mod tests {
         let Some(p) = shipped_variants().into_iter().find(|p| p.ends_with("heavy_standoff_012.mvar")) else { return };
         let data = crate::mvar::read_expanded(&p).unwrap();
         assert!(to_mcc(&data).is_none(), "a packed file is not a console one");
-        let mut v = parse_h3_payload_as_stored(blf_h3_mvar_chunk(&data).unwrap().0).unwrap();
+        let v = parse_h3_payload_as_stored(blf_h3_mvar_chunk(&data).unwrap().0).unwrap();
         let out = to_mcc(&image(&v)).unwrap().unwrap();
         assert_eq!(out[..128], data[..128], "the `_blf` / `athr` chunks are the shipped ones");
-        v.checksum ^= 1;
-        assert!(to_mcc(&image(&v)).unwrap().is_err());
+        let mut other = v.clone();
+        other.checksum ^= 1;
+        assert!(to_mcc(&image(&other)).unwrap().is_ok(), "same prices, so the same palette");
+        other.quotas[3].price += 1.0;
+        assert!(to_mcc(&image(&other)).unwrap().is_err());
+    }
+
+    /// The packed version 12 form, without a usable checksum: every quota finds its definition again.
+    #[test]
+    fn packed_version_12_gets_its_palette_from_the_prices() {
+        let (mut n, mut refused) = (0, 0);
+        for p in shipped_variants() {
+            let data = crate::mvar::read_expanded(&p).unwrap();
+            let v = parse_h3_payload_as_stored(blf_h3_mvar_chunk(&data).unwrap().0).unwrap();
+            if v.version != H3_VARIANT_VERSION || v.num_quotas == 0 { continue; }
+            let mut old = v.clone();
+            (old.version, old.checksum) = (12, 0xF269_7AA7);
+            for (k, q) in old.quotas.iter_mut().enumerate() { q.definition = 0xE174_0000 + k as u32 * 0x0001_0001; }
+            let old = rebuild_h3_file(&data, &old, &old.objects, None).unwrap();
+            let Ok(new) = to_mcc(&old).expect("recognised") else { refused += 1; continue };
+            let got = parse_h3_payload_as_stored(blf_h3_mvar_chunk(&new).unwrap().0).unwrap();
+            assert_eq!((got.version, &got.objects), (H3_VARIANT_VERSION, &v.objects), "{}", p.display());
+            for (k, (a, b)) in got.quotas.iter().zip(&v.quotas).enumerate().take_while(|(_, (_, b))| b.kind() <= 7) { assert_eq!(a, b, "{} quota {k}", p.display()); }
+            n += 1;
+        }
+        eprintln!("{n} converted, {refused} refused (edited prices)");
+        assert!(n == 0 && refused == 0 || n > 20 * refused);
     }
 
     /// Write the converted form of `HMS_H3_PROBE_MVAR` next to it (`<file>.mcc`), to check with another decoder.
