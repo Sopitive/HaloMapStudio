@@ -2920,6 +2920,8 @@ struct App {
     /// True while RMB mouse-look is active (started over the viewport); the OS cursor
     /// is hidden and captured for the whole fly, even if the pointer would leave the viewport.
     flying: bool,
+    /// The fly button's state last frame: a press is the change, so key auto-repeat is not one.
+    fly_was_down: bool,
     /// The CursorGrab mode currently requested from the OS (None/Confined/Locked).
     cursor_grab: u8,
     /// Datum counter for Shift+D duplicates of .mvar objects (0xD8xxxxxx, distinct from the
@@ -3312,6 +3314,8 @@ struct App {
     /// #wire-visible  Draw the SELECTION wireframe through other objects (depth test ALWAYS).
     /// Off by default, persisted (`wire_xray.txt`), script `wirexray`.
     wire_xray: bool,
+    /// View > "Selection wireframe": draw it at all. Persisted, script `wireframe`.
+    show_wireframe: bool,
     /// #quant-error  "Save-precision ghost": draw the selected object(s) at the pose the `.mvar`
     /// will ACTUALLY hold after its quantisers, plus the exaggeration factor that makes a
     /// thousandth-of-a-unit drift visible. Off at x1 by default, persisted (`quant_ghost.txt`),
@@ -3893,6 +3897,7 @@ impl App {
             ctx_menu_pos: None,
             suppress_next_click: false,
             flying: false,
+            fly_was_down: false,
             cursor_grab: 0,
             next_dup_datum: 0xD800_0000,
             edit_undo: Vec::new(),
@@ -4079,6 +4084,7 @@ impl App {
             bsp_warn_skip_once: false,
             show_triggers: false,
             wire_xray: wire_xray::load_setting(),
+            show_wireframe: wire_xray::load_shown(),
             quant_ghost: quant_error_ui::env_setting().unwrap_or_else(quant_error_ui::load_setting),
             quant_ghost_sig: 0,
             save_precision_on: quant_error_ui::load_save_precision(),
@@ -5783,7 +5789,7 @@ impl App {
                 (e, color_hover::preview_map(sel, e, |d| self.object_responds_to_color(d)))
             });
         }
-        self.renderer.set_highlight_hidden(self.hover_hidden);
+        self.sync_wireframe();
         // #wire-visible  Keep the selection lane's depth mode in step with the View switch (the
         // renderer starts depth-tested; the switch is persisted, so it can be on from a past run).
         self.renderer.set_highlight_xray(self.wire_xray);
@@ -5818,8 +5824,12 @@ impl App {
         self.hover_preview = None;
         self.hover_state = Default::default();
         if std::mem::replace(&mut self.hover_hidden, false) {
-            self.renderer.set_highlight_hidden(false);
+            self.sync_wireframe();
         }
+    }
+
+    fn sync_wireframe(&mut self) {
+        self.renderer.set_highlight_hidden(wire_xray::hidden(self.show_wireframe, self.xform.is_some(), self.hover_hidden));
     }
 
     /// Inject this frame's scripted pointer events (see `sim_pointer` / `sim_click`).
@@ -7722,7 +7732,7 @@ impl App {
         // Every key here is a BINDING (Settings ▸ Controls & keyboard, keybinds.rs); the
         // defaults are the Shift+D / G / R / E / X / Y / Z the app has always used. Escape is
         // deliberately NOT rebindable — it is the universal way out.
-        let flying_now = self.fly_button_down(ctx);
+        let flying_now = self.fly_keys_live(ctx);
         let (shift_d, g, r, sc, e, kx, ky, kz, esc, enter, magnet) = ctx.input(|i| {
             use keybinds::Action as A;
             let ph = &self.phys;
@@ -7748,7 +7758,7 @@ impl App {
         // magnet modifier + an axis lock).
         let shift_held = ctx.input(|i| self.keys.down(keybinds::Action::PrecisionSlow, i, &self.phys));
         let lclick = response.clicked_by(egui::PointerButton::Primary);
-        let drag_started = response.drag_started_by(egui::PointerButton::Primary);
+        let drag_started = response.drag_started_by(egui::PointerButton::Primary) && !self.hands_free_fly();
         let drag_stopped = response.drag_stopped_by(egui::PointerButton::Primary);
         // Global press/release so a MODAL op can be confirmed even when the cursor has drifted
         // over a side panel (the viewport response wouldn't see that click). Drag ops are owned
@@ -7759,7 +7769,9 @@ impl App {
         // dragging to look around would drag the object instead. Only for MODAL ops (not gizmo
         // drag_mode, which is owned by a held primary button); the cancel restores start poses and
         // the same right-drag then flows to the camera next frame.
-        let rmb_pressed = ctx.input(|i| self.keys.mouse_pressed(keybinds::Action::FlyLook, i));
+        // (it stays the cancel button when a keyboard key flies)
+        let key_flies = self.keys.pointer_button(keybinds::Action::FlyLook).is_none();
+        let rmb_pressed = ctx.input(|i| self.keys.mouse_pressed(keybinds::Action::FlyLook, i) || (key_flies && i.pointer.secondary_pressed()));
         let had_op = self.xform.is_some();
         let hov = response.hovered();
 
@@ -8403,7 +8415,7 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        let flying_now = self.fly_button_down(ctx);
+        let flying_now = self.fly_keys_live(ctx);
         let (ctrl_a, shift_a, frame_f) = ctx.input(|i| {
             use keybinds::Action as A;
             let ph = &self.phys;
@@ -8713,30 +8725,53 @@ impl App {
         }
     }
 
-    /// Is the bound fly/look button (right mouse by default) held? Several handlers ask,
-    /// because a key that flies the camera while it is held must not also fire its editor
-    /// meaning (Shift+D duplicating instead of boosting right-ward flight, say).
+    /// Is the bound fly/look button (right mouse by default) held? A keyboard key is not while a text field
+    /// is being typed in.
     fn fly_button_down(&self, ctx: &egui::Context) -> bool {
-        ctx.input(|i| self.keys.down(keybinds::Action::FlyLook, i, &self.phys))
+        (self.keys.pointer_button(keybinds::Action::FlyLook).is_some() || !ctx.wants_keyboard_input())
+            && ctx.input(|i| self.keys.down(keybinds::Action::FlyLook, i, &self.phys))
+    }
+
+    /// Do the fly keys belong to the camera now? Several handlers ask, because a key that flies the camera
+    /// must not also fire its editor meaning (Shift+D duplicating instead of boosting right-ward flight, say).
+    fn fly_keys_live(&self, ctx: &egui::Context) -> bool {
+        self.flying || (!self.keys.fly_toggle && self.fly_button_down(ctx))
+    }
+
+    /// Flying with no button held: the pointer is hidden and still, so a click has nothing to aim at.
+    fn hands_free_fly(&self) -> bool {
+        self.flying && self.keys.fly_toggle
+    }
+
+    /// Did the fly button go down this frame? Called once per viewport frame, whoever owns the input.
+    fn fly_pressed(&mut self, ctx: &egui::Context) -> bool {
+        let down = self.fly_button_down(ctx);
+        let was = std::mem::replace(&mut self.fly_was_down, down);
+        // (a click shorter than a frame is never seen held)
+        (down && !was) || ctx.input(|i| self.keys.mouse_pressed(keybinds::Action::FlyLook, i))
     }
 
     /// Fly + mouse-look, when the viewport is interacted with. Which keys and which mouse
     /// button is Settings ▸ Controls & keyboard (keybinds.rs); the defaults are WASD/QE + RMB.
-    fn update_camera(&mut self, ctx: &egui::Context, viewport_response: &egui::Response) {
+    fn update_camera(&mut self, ctx: &egui::Context, viewport_response: &egui::Response, pressed: bool) {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         let cam_before = self.camera.pos;
 
-        // A fly starts when RMB is PRESSED over the viewport and lasts until RMB is
-        // released, wherever the (hidden, captured) cursor is by then. While flying, mouse-look
+        // A fly starts when RMB is PRESSED over the viewport and lasts until RMB is released (or pressed
+        // again, `Keybinds::fly_toggle`), wherever the (hidden, captured) cursor is by then. While flying, mouse-look
         // integrates the RAW device motion: with the cursor locked in place the pointer position
         // never changes, so egui's drag_delta would be zero.
         // The fly button is a BINDING (keybinds::Action::FlyLook, right mouse by default), so a
         // left-handed user can put "look around" on the other button.
-        let (rmb_pressed, rmb_released) = ctx.input(|i| {
-            (self.keys.mouse_pressed(keybinds::Action::FlyLook, i), self.keys.mouse_released(keybinds::Action::FlyLook, i))
-        });
-        if rmb_pressed && viewport_response.hovered() { self.flying = true; }
-        if rmb_released || !self.fly_button_down(ctx) { self.flying = false; }
+        let toggle = self.keys.fly_toggle;
+        let leave = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        let was = self.flying;
+        self.flying = keybinds::fly_step(was, toggle, pressed, self.fly_button_down(ctx), viewport_response.hovered(), leave);
+        if toggle && self.flying && !was {
+            self.status = format!("Flying: press {} or Escape to stop.", self.keys.label(keybinds::Action::FlyLook));
+        } else if toggle && was && !self.flying {
+            self.status = "Stopped flying.".into();
+        }
         // #film  While FOLLOWING a player, the same look-drag orbits the subject instead of
         // turning a free camera. It has to work this way round: `film_tick` overwrites the app
         // camera's position, yaw and pitch from `solve_camera` every frame in a film camera mode,
@@ -8751,9 +8786,8 @@ impl App {
         );
         if self.flying {
             const SENS: f32 = 0.005;
-            let look_btn = self.keys.pointer_button(keybinds::Action::FlyLook).unwrap_or(egui::PointerButton::Secondary);
             let d = Self::raw_mouse_motion(ctx).map(|(x, y)| egui::vec2(x, y))
-                .unwrap_or_else(|| if viewport_response.dragged_by(look_btn) { viewport_response.drag_delta() } else { egui::Vec2::ZERO });
+                .unwrap_or_else(|| ctx.input(|i| i.pointer.delta()));
             if film_orbiting {
                 if let Some(pb) = self.film_play.as_deref_mut() {
                     pb.rig.drag(-d.x * SENS, d.y * SENS);
@@ -8774,8 +8808,7 @@ impl App {
         // Which keys these ARE is Settings ▸ Controls & keyboard; the defaults are the
         // familiar W/A/S/D + Q/E (and R/F), matched by key POSITION so the cluster keeps its
         // shape on an AZERTY or Dvorak keyboard (see keybinds.rs).
-        let rmb_held = self.fly_button_down(ctx);
-        if (viewport_response.hovered() || viewport_response.dragged() || self.flying) && rmb_held {
+        if self.flying || ((viewport_response.hovered() || viewport_response.dragged()) && !leave && self.fly_keys_live(ctx)) {
             let (fwd, right) = (self.camera.forward(), self.camera.right());
             let up = glam::Vec3::Z;
             // The step itself lives in keybinds::fly_velocity so it can be tested on its own:
@@ -10909,6 +10942,14 @@ impl App {
             // the viewport ghost and the snap action, all through one verb.
             EditorCommand::Precision { sub, args } => self.precision_cmd(&sub, &args),
             // #wire-visible  Persisted like the View checkbox; applied straight to the lane.
+            EditorCommand::Wireframe(set) => {
+                if let Some(on) = set {
+                    self.show_wireframe = on;
+                    wire_xray::save_shown(on);
+                    self.sync_wireframe();
+                }
+                Ok(wire_xray::shown_line(self.show_wireframe))
+            }
             EditorCommand::WireXray(set) => {
                 if let Some(on) = set {
                     self.wire_xray = on;
@@ -12829,7 +12870,7 @@ impl App {
         ui.add_space(4.0);
         // Fly speed (Ctrl + wheel over the viewport is the quick way).
         ui.add(egui::Slider::new(&mut self.move_speed, 0.5..=200.0).text("fly speed"))
-            .on_hover_text("Camera speed while flying (hold the right mouse button + WASD). Ctrl + mouse wheel over the viewport does the same.");
+            .on_hover_text("Camera speed while flying (the fly button and keys are in Settings > Controls & keyboard). Ctrl + mouse wheel over the viewport does the same.");
         // Camera collision. Kept beside the other viewport behaviour rather than in the
         // lighting block, because it changes how the camera MOVES, not how the scene looks.
         ui.horizontal(|ui| {
@@ -16043,13 +16084,19 @@ impl App {
                 // by default. Never built for scenario objects or BSP. Persisted.
                 let n_tris = self.objscene().map(|s| s.blocker_overlay().0.len() / 3).unwrap_or(0);
                 if ui.checkbox(&mut self.show_blockers, "Show hidden-block physics hulls")
-                    .on_hover_text(format!("Draw the physics hull (orange volume + outline) of every hidden block placed by the variant -- invisible walls such as the nut_blockers a shipped variant seals the map with ({n_tris} hull triangles on this map). On by default; untick for the game's look. Map (scenario) objects and the BSP never get a hull; the selected object's wireframe always shows."))
+                    .on_hover_text(format!("Draw the physics hull (orange volume + outline) of every hidden block placed by the variant -- invisible walls such as the nut_blockers a shipped variant seals the map with ({n_tris} hull triangles on this map). On by default; untick for the game's look. Map (scenario) objects and the BSP never get a hull; the selected object's wireframe has its own switch."))
                     .changed()
                 {
                     physics_outlines::save_setting(self.show_blockers);
                     self.overlays_dirty = true;
                 }
                 // #wire-visible  The selection wireframe's depth mode. Persisted.
+                if ui.checkbox(&mut self.show_wireframe, "Selection wireframe")
+                    .on_hover_text("Outline the selected objects with their own edges. Off: the outline shows only while you move, turn or scale something, to show where it will go. Script: wireframe on|off|get.")
+                    .changed()
+                {
+                    wire_xray::save_shown(self.show_wireframe);
+                }
                 let wx_status = self.wire_xray_status();
                 if ui.checkbox(&mut self.wire_xray, "Selection wireframe through objects")
                     .on_hover_text(format!("Draw the selected object's wireframe THROUGH anything in front of it, so a piece buried in the terrain or behind a wall still shows its whole outline. Off by default (the wireframe is hidden where geometry covers it). The wireframe itself is always drawn with a dark outline under a bright core, so it stays readable on white Forge pieces and in dark interiors alike. Script: wirexray on|off|get.\n{wx_status}"))
@@ -19422,13 +19469,13 @@ impl eframe::App for App {
                     let k = &self.keys;
                     let kb = |a: A| k.label(a);
                     let fly = kb(A::FlyLook);
-                    ui.strong(format!("Camera (hold {} over the viewport to fly)", fly.to_lowercase()));
-                    row(ui, &format!("{}-drag", fly), "Look around");
-                    row(ui, &k.labels(&[A::CamForward, A::CamLeft, A::CamBack, A::CamRight]), "Fly forward / left / back / right (fly button held)");
-                    row(ui, &kb(A::CamUp), "Fly up (fly button held)");
-                    row(ui, &kb(A::CamDown), "Fly down (fly button held)");
-                    row(ui, &format!("{} (hold)", kb(A::FlyFaster)), "4x fly speed (fly button held)");
-                    row(ui, &format!("{} (hold)", kb(A::FlySlower)), "Quarter fly speed, for lining up a close shot (fly button held)");
+                    ui.strong(if k.fly_toggle { format!("Camera (press {fly} over the viewport to fly, and again or Escape to stop)") } else { format!("Camera (hold {fly} over the viewport to fly)") });
+                    row(ui, "Mouse", "Look around (while flying)");
+                    row(ui, &k.labels(&[A::CamForward, A::CamLeft, A::CamBack, A::CamRight]), "Fly forward / left / back / right (while flying)");
+                    row(ui, &kb(A::CamUp), "Fly up (while flying)");
+                    row(ui, &kb(A::CamDown), "Fly down (while flying)");
+                    row(ui, &format!("{} (hold)", kb(A::FlyFaster)), "4x fly speed (while flying)");
+                    row(ui, &format!("{} (hold)", kb(A::FlySlower)), "Quarter fly speed, for lining up a close shot (while flying)");
                     row(ui, "Ctrl + wheel", "Change fly speed (viewport hovered)");
                     row(ui, &kb(A::FrameSelected), "Fly the camera to the selected object (not flying, no text field focused)");
                     row(ui, &kb(A::Screenshot), "Screenshot to the captures folder");
@@ -20934,6 +20981,7 @@ impl eframe::App for App {
         // pointer outside its rect, a collapsed window or no selection all report None -> preview
         // off, wireframe back on this same frame).
         self.panel_hover_preview(hovered_popup, hovered_entry);
+        self.sync_wireframe();
 
         // Bottom STATUS BAR — load progress lives here (under the renderer), for BOTH the map BSP
         // load AND the map-variant object decode (which streams in over frames). Shown at the very
@@ -21273,6 +21321,7 @@ impl eframe::App for App {
             // #play  A modal move / rotate must not start while test mode is driving the biped
             // either — `G` is a transform and a player holding keys should never begin dragging
             // their own scenery.
+            let had_transform = self.xform.is_some();
             let xform_active = if placing_active || self.play.is_some() {
                 false
             } else {
@@ -21283,11 +21332,14 @@ impl eframe::App for App {
             // (both would read the same WASD cluster and the view would do both at once), and
             // object picking must not fire under the crosshair. Escape leaves, which
             // `update_play` handles itself so it works with no menu open.
+            // (the press that cancels a move is not also one that starts a flight nobody is holding)
+            let fly_pressed = self.fly_pressed(ctx) && !(had_transform && self.keys.fly_toggle);
             if self.play.is_some() {
                 self.update_play(ctx, &response);
             } else if !xform_active && !placing_active {
-                self.update_camera(ctx, &response);
-                self.handle_pick(&response);
+                let hands_free = self.hands_free_fly();
+                self.update_camera(ctx, &response, fly_pressed);
+                if !hands_free { self.handle_pick(&response); }
             } else {
                 self.flying = false;
             }
@@ -21303,7 +21355,7 @@ impl eframe::App for App {
                 && !placing_active
                 && self.pending_place.is_none()
             {
-                if response.drag_started_by(egui::PointerButton::Primary) {
+                if response.drag_started_by(egui::PointerButton::Primary) && !self.hands_free_fly() {
                     self.box_select_start = response.interact_pointer_pos();
                 }
                 if let Some(start) = self.box_select_start {

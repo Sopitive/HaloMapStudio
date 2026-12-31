@@ -192,6 +192,8 @@ pub struct ScriptHost {
     /// #wire-visible  Draw the SELECTION wireframe through other objects (HMS_WIRE_XRAY seeds
     /// it, default off; `wirexray on|off` changes it for this run).
     wire_xray: bool,
+    /// Draw the selection wireframe at all (`wireframe on|off`, for this run).
+    show_wireframe: bool,
     /// #quant-error  The save-precision ghost (run-local; `HMS_QUANT_GHOST=1` / `1x40` seeds it,
     /// `precision ghost on|off|<factor>` changes it), so a batch capture can show the predicted
     /// pose exactly as the interactive viewport does.
@@ -349,6 +351,7 @@ impl ScriptHost {
             show_collision_hull: false,
             show_physics_hull: false,
             wire_xray: crate::wire_xray::env_wire_xray(),
+            show_wireframe: true,
             quant_ghost: crate::quant_error_ui::env_setting().unwrap_or_default(),
             save_precision_on: true,
             last_save_report: None,
@@ -1472,6 +1475,7 @@ impl ScriptHost {
             (lines, fallback)
         };
         self.renderer.set_highlight_xray(self.wire_xray);
+        self.renderer.set_highlight_hidden(crate::wire_xray::hidden(self.show_wireframe, false, false));
         if wire_lines.is_empty() {
             self.renderer.set_highlight(&self.device, wire_box);
         } else {
@@ -3272,6 +3276,10 @@ impl ScriptHost {
             // #film  Reach Theater saved films. Everything but drawing works headless.
             EditorCommand::Film { sub, args } => self.film_verb(&sub, &args),
             // #wire-visible  Run-local; the selection lane is re-applied on every screenshot.
+            EditorCommand::Wireframe(set) => {
+                if let Some(on) = set { self.show_wireframe = on; }
+                Ok(crate::wire_xray::shown_line(self.show_wireframe))
+            }
             EditorCommand::WireXray(set) => {
                 if let Some(on) = set { self.wire_xray = on; }
                 Ok(self.wire_xray_status())

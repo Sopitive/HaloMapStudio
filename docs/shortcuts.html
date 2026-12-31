@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.5 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.6 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -49,7 +49,7 @@
 <h2 style="margin-top:0">Every key here can be changed</h2>
 <p>The keys on this page are the <strong>defaults</strong>. <em>Settings ▸ Controls &amp; keyboard…</em> lets you
 rebind any of them: the camera fly keys, the move / rotate / duplicate keys, the axis locks, undo, redo,
-delete, select-all, the nudges, the held modifiers, and which mouse button flies the camera. Click a key,
+delete, select-all, the nudges, the held modifiers, and which mouse button or keyboard key flies the camera. Click a key,
 press the new one, and it is saved straight away.</p>
 <p>Two ready-made sets are one click away, for people who hold the mouse in their <strong>left</strong> hand:
 <em>Left-handed — arrow keys</em> flies the camera on the arrow cluster with <kbd>PgUp</kbd> / <kbd>PgDn</kbd>
@@ -74,7 +74,7 @@ one action falls back to its default and the page tells you which.</p>
 </div>
 
 <h2>Camera</h2>
-<p>Hold the <strong>right mouse button</strong> over the viewport to fly (which button that is, and every key below, is yours to change — see <a href="#rebind">above</a>). While you fly (and while a grab / rotate transform is active) the OS cursor is <strong>hidden and captured</strong> — locked in place on Windows and Wayland, confined to the window on X11 — so it cannot wander onto the side panels; it is released when you let go of the button.</p>
+<p>Hold the <strong>right mouse button</strong> over the viewport to fly (which button or key that is, whether you hold it or press it once to start and again to stop, and every key below, is yours to change — see <a href="#rebind">above</a>). While you fly (and while a grab / rotate transform is active) the OS cursor is <strong>hidden and captured</strong> — locked in place on Windows and Wayland, confined to the window on X11 — so it cannot wander onto the side panels; it is released when you let go of the button.</p>
 <div class="tablewrap"><table>
 <tr><th>Keys</th><th>Action</th></tr>
 <tr><td>Right-drag</td><td>Look around</td></tr>
@@ -181,6 +181,7 @@ one action falls back to its default and the page tells you which.</p>
 <tr><td><em>View ▸ Show sounds and effects</em></td><td>Draw the placed sounds and effects of a Halo 3 variant (on by default; persisted). Script: <code>soundfx on|off</code>.</td></tr>
 <tr><td><em>View ▸ Show hidden-block physics hulls</em></td><td>Draw the physics hulls of the variant's hidden (invisible) blocks (on by default; persisted). Script: <code>outlines on|off</code>.</td></tr>
 <tr><td><em>View ▸ Overlays: Show in-game pose (ghost)</em></td><td>Draw the selected object(s) in violet at the pose the <code>.mvar</code> will really hold after quantisation, with an <em>exaggerate</em> factor so a sub-millimetre drift is visible (off by default; persisted). The status bar says when it is on and when it is exaggerated. Script: <code>precision ghost on|off|&lt;factor&gt;</code>. See <a href="editing.html#precision">Save precision</a>.</td></tr>
+<tr><td><em>View ▸ Selection wireframe</em></td><td>Outline the selected objects with their own edges (on by default; persisted). Off, the outline shows only while you move, turn or scale something. Script: <code>wireframe on|off</code>.</td></tr>
 <tr><td><em>View ▸ Selection wireframe through objects</em></td><td>Draw the selected object's wireframe through anything in front of it, so a buried or hidden piece still shows its whole outline (off by default; persisted). The wireframe itself always has a dark outline under a bright core, so it stays readable on white Forge pieces and in dark interiors alike. Script: <code>wirexray on|off</code>.</td></tr>
 <tr><td><em>View ▸ Trigger volumes</em></td><td>Draw the scenario's trigger volumes as wireframe boxes (off by default). Script: <code>triggers on|off</code>.</td></tr>
 <tr><td><em>View ▸ Soft ceilings (map floor)</em></td><td>Draw the invisible planes that bound the playable space — the map floor, walls and sky ceiling (off by default; persisted). Script: <code>softceilings on|off</code>.</td></tr>
@@ -194,7 +195,7 @@ one action falls back to its default and the page tells you which.</p>
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.9.5 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.6 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

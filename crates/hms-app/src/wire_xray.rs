@@ -14,8 +14,37 @@
 //!
 //! Persisted in the settings dir like `map_spawns.txt` / `physics_outlines.txt`; script verb
 //! `wirexray on|off|get`; `HMS_WIRE_XRAY=1` for headless verification.
+//!
+//! View > "Selection wireframe" (`wireframe.txt`, script `wireframe on|off|get`) turns the whole lane off.
 
 const SETTING_FILE: &str = "wire_xray.txt";
+const SHOWN_FILE: &str = "wireframe.txt";
+
+/// Is the selection wireframe left undrawn this frame? While an object is being moved, turned or scaled the
+/// wireframe is the only thing that shows where it will end up, so it is always drawn then.
+pub fn hidden(shown: bool, transforming: bool, color_preview: bool) -> bool {
+    color_preview || (!shown && !transforming)
+}
+
+/// The persisted "Selection wireframe" switch. Default ON.
+pub fn load_shown() -> bool {
+    crate::project::settings_dir().map_or(true, |d| shown_from_dir(&d))
+}
+
+fn shown_from_dir(dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(dir.join(SHOWN_FILE)).ok().and_then(|s| crate::map_spawns::parse_flag(&s)).unwrap_or(true)
+}
+
+pub fn save_shown(on: bool) {
+    if let Some(dir) = crate::project::settings_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(SHOWN_FILE), if on { "1" } else { "0" });
+    }
+}
+
+pub fn shown_line(on: bool) -> String {
+    format!("selection wireframe: {}", if on { "shown" } else { "off (drawn only while an object is being moved)" })
+}
 
 /// The persisted GUI toggle (settings dir). DEFAULT OFF: absent / unreadable / garbage = false.
 pub fn load_setting() -> bool {
@@ -82,6 +111,20 @@ mod tests {
         assert!(!load_from_dir(&dir));
         std::fs::write(dir.join(SETTING_FILE), " on\n").unwrap();
         assert!(load_from_dir(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wireframe_switch_hides_all_but_a_move_in_progress() {
+        assert!(!hidden(true, false, false));
+        assert!(hidden(false, false, false));
+        assert!(!hidden(false, true, false), "a move has no other preview");
+        assert!(hidden(true, false, true) && hidden(false, false, true), "a colour preview hides it either way");
+        let dir = std::env::temp_dir().join(format!("hms_wireframe_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(shown_from_dir(&dir), "on until turned off");
+        std::fs::write(dir.join(SHOWN_FILE), "0").unwrap();
+        assert!(!shown_from_dir(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -72,7 +72,7 @@ pub enum Context {
 impl Context {
     pub fn label(self) -> &'static str {
         match self {
-            Context::Camera => "Camera (while the fly button is held)",
+            Context::Camera => "Camera (while flying)",
             Context::Transform => "Transform (while a move / rotate is live)",
             Context::Editor => "Selection & editing",
             Context::Play => "Test mode (playing on the map)",
@@ -237,15 +237,15 @@ impl Action {
         use Context as C;
         use ModRule as M;
         let (id, label, hint, context, rule, held, mouse) = match self {
-            A::CamForward => ("cam_forward", "Fly forward", "Hold to fly the camera forward (fly button held).", C::Camera, M::Any, true, false),
-            A::CamBack => ("cam_back", "Fly back", "Hold to fly the camera backwards (fly button held).", C::Camera, M::Any, true, false),
-            A::CamLeft => ("cam_left", "Fly left", "Hold to fly the camera left (fly button held).", C::Camera, M::Any, true, false),
-            A::CamRight => ("cam_right", "Fly right", "Hold to fly the camera right (fly button held).", C::Camera, M::Any, true, false),
-            A::CamUp => ("cam_up", "Fly up", "Hold to fly the camera straight up (fly button held).", C::Camera, M::Any, true, false),
-            A::CamDown => ("cam_down", "Fly down", "Hold to fly the camera straight down (fly button held).", C::Camera, M::Any, true, false),
+            A::CamForward => ("cam_forward", "Fly forward", "Hold to fly the camera forward while flying.", C::Camera, M::Any, true, false),
+            A::CamBack => ("cam_back", "Fly back", "Hold to fly the camera backwards while flying.", C::Camera, M::Any, true, false),
+            A::CamLeft => ("cam_left", "Fly left", "Hold to fly the camera left while flying.", C::Camera, M::Any, true, false),
+            A::CamRight => ("cam_right", "Fly right", "Hold to fly the camera right while flying.", C::Camera, M::Any, true, false),
+            A::CamUp => ("cam_up", "Fly up", "Hold to fly the camera straight up while flying.", C::Camera, M::Any, true, false),
+            A::CamDown => ("cam_down", "Fly down", "Hold to fly the camera straight down while flying.", C::Camera, M::Any, true, false),
             A::FlyFaster => ("fly_faster", "Fly faster (hold)", "Hold while flying for 4x the fly speed.", C::Camera, M::Any, true, false),
             A::FlySlower => ("fly_slower", "Fly slower (hold)", "Hold while flying for a quarter of the fly speed — for lining up a close shot.", C::Camera, M::Any, true, false),
-            A::FlyLook => ("fly_look", "Fly / look around (hold)", "Hold this mouse button over the viewport to look around and enable the fly keys.", C::Camera, M::Any, true, true),
+            A::FlyLook => ("fly_look", "Fly / look around", "Starts flying, with the pointer over the viewport: the mouse looks around and the fly keys move. A mouse button or a keyboard key.", C::Camera, M::Any, true, true),
 
             A::ModalMove => ("modal_move", "Move the selection", "Starts a modal move: the selection follows the pointer until you click or confirm.", C::Transform, M::Any, false, false),
             A::ModalRotate => ("modal_rotate", "Rotate the selection", "Starts a modal rotate about the view axis (or the locked axis).", C::Transform, M::Any, false, false),
@@ -339,15 +339,20 @@ pub enum MouseBtn {
     Left,
     Right,
     Middle,
+    /// The two thumb buttons.
+    Side1,
+    Side2,
 }
 
 impl MouseBtn {
-    pub const ALL: [MouseBtn; 3] = [MouseBtn::Right, MouseBtn::Left, MouseBtn::Middle];
+    pub const ALL: [MouseBtn; 5] = [MouseBtn::Right, MouseBtn::Left, MouseBtn::Middle, MouseBtn::Side1, MouseBtn::Side2];
     pub fn label(self) -> &'static str {
         match self {
             MouseBtn::Left => "Left mouse",
             MouseBtn::Right => "Right mouse",
             MouseBtn::Middle => "Middle mouse",
+            MouseBtn::Side1 => "Mouse button 4",
+            MouseBtn::Side2 => "Mouse button 5",
         }
     }
     fn tag(self) -> &'static str {
@@ -355,6 +360,8 @@ impl MouseBtn {
             MouseBtn::Left => "Mouse1",
             MouseBtn::Right => "Mouse2",
             MouseBtn::Middle => "Mouse3",
+            MouseBtn::Side1 => "Mouse4",
+            MouseBtn::Side2 => "Mouse5",
         }
     }
     fn to_egui(self) -> egui::PointerButton {
@@ -362,6 +369,8 @@ impl MouseBtn {
             MouseBtn::Left => egui::PointerButton::Primary,
             MouseBtn::Right => egui::PointerButton::Secondary,
             MouseBtn::Middle => egui::PointerButton::Middle,
+            MouseBtn::Side1 => egui::PointerButton::Extra1,
+            MouseBtn::Side2 => egui::PointerButton::Extra2,
         }
     }
 }
@@ -490,6 +499,8 @@ impl Binding {
             "alt" | "option" | "opt" => return Some(Binding::chord(Mods { alt: true, ..mods })),
             "mouse1" | "lmb" => return Some(Binding::mouse(MouseBtn::Left).with(mods)),
             "mouse2" | "rmb" => return Some(Binding::mouse(MouseBtn::Right).with(mods)),
+            "mouse4" => return Some(Binding::mouse(MouseBtn::Side1).with(mods)),
+            "mouse5" => return Some(Binding::mouse(MouseBtn::Side2).with(mods)),
             "mouse3" | "mmb" => return Some(Binding::mouse(MouseBtn::Middle).with(mods)),
             _ => {}
         }
@@ -671,6 +682,8 @@ pub struct Keybinds {
     /// then, so pressing G to bind it cannot also start a modal move, and the keys you are
     /// trying to assign do not fly the camera out of the map while you assign them.
     pub listening: bool,
+    /// The fly button starts and stops flying with one press each, instead of flying while it is held.
+    pub fly_toggle: bool,
 }
 
 impl Default for Keybinds {
@@ -783,7 +796,7 @@ impl Keybinds {
                 // The arrow keys and PgUp/PgDn keep nudging the selection (unchanged).
             }
         }
-        Keybinds { preset, binds, load_notes: Vec::new(), listening: false }
+        Keybinds { preset, binds, load_notes: Vec::new(), listening: false, fly_toggle: false }
     }
 
     pub fn bind(&self, a: Action) -> Bind {
@@ -854,7 +867,9 @@ impl Keybinds {
                 if a == b {
                     continue; // an action's own two slots are alternatives, not a clash
                 }
-                if !a.spec().context.overlaps(b.spec().context) {
+                // A keyboard fly key is read while editing too: it is what starts the flight.
+                let starts_flight = |x: Action, y: Action| x == Action::FlyLook && matches!(ba.trigger, Trigger::Key { .. }) && y.spec().context != Context::Play;
+                if !a.spec().context.overlaps(b.spec().context) && !starts_flight(a, b) && !starts_flight(b, a) {
                     continue;
                 }
                 if same_trigger(ba, bb) && ba.mods == bb.mods {
@@ -907,17 +922,6 @@ impl Keybinds {
         })
     }
 
-    /// Did this action's pointer button come up this frame?
-    pub fn mouse_released(&self, a: Action, i: &egui::InputState) -> bool {
-        if self.listening {
-            return false;
-        }
-        self.bind(a).each().any(|b| match b.trigger {
-            Trigger::Mouse(m) => i.pointer.button_released(m.to_egui()),
-            _ => false,
-        })
-    }
-
     /// `egui::PointerButton` of a mouse-bound action, for the response helpers that need it.
     pub fn pointer_button(&self, a: Action) -> Option<egui::PointerButton> {
         self.bind(a).each().find_map(|b| match b.trigger {
@@ -951,6 +955,7 @@ impl Keybinds {
                 return out;
             }
         };
+        out.fly_toggle = file.fly_toggle;
         for (id, spec) in &file.bindings {
             let Some(a) = Action::from_id(id) else {
                 out.load_notes.push(format!("keybinds.json: '{id}' is not an action in this version — ignored."));
@@ -993,7 +998,7 @@ impl Keybinds {
             }
             bindings.insert(a.id().to_string(), BindSpec::Many(v));
         }
-        let file = KeybindsFile { version: 1, preset: self.matched_preset(), bindings };
+        let file = KeybindsFile { version: 1, preset: self.matched_preset(), fly_toggle: self.fly_toggle, bindings };
         serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{}".into())
     }
 
@@ -1251,6 +1256,18 @@ pub fn fly_velocity(
     v
 }
 
+/// Is the camera flying after this frame? `pressed` = the fly button went down this frame (auto-repeat does not
+/// count), `down` = it is held, `over` = the pointer is over the viewport, `leave` = Escape, or the window lost
+/// the keyboard.
+pub fn fly_step(flying: bool, toggle: bool, pressed: bool, down: bool, over: bool, leave: bool) -> bool {
+    match (toggle, flying) {
+        _ if leave => false,
+        (false, _) => (flying || (pressed && over)) && down,
+        (true, true) => !pressed,
+        (true, false) => pressed && over,
+    }
+}
+
 // ===================== physical key state =====================
 
 /// Held and just-pressed key POSITIONS, which `egui::InputState` does not track.
@@ -1306,6 +1323,8 @@ struct KeybindsFile {
     version: u32,
     #[serde(default)]
     preset: Preset,
+    #[serde(default)]
+    fly_toggle: bool,
     #[serde(default)]
     bindings: std::collections::BTreeMap<String, BindSpec>,
 }
@@ -1432,8 +1451,7 @@ pub fn ui(s: UiState, ph: &PhysState, ui: &mut egui::Ui) -> bool {
         for p in Preset::ALL {
             if ui.selectable_label(shown == p, p.label()).on_hover_text(p.hint()).clicked() {
                 let listening = keys.listening;
-                *keys = Keybinds::of(p);
-                keys.listening = listening;
+                *keys = Keybinds { listening, fly_toggle: keys.fly_toggle, ..Keybinds::of(p) };
                 *capture = None;
                 *msg = Some(format!("Applied the \"{}\" controls.", p.label()));
                 changed = true;
@@ -1569,18 +1587,26 @@ fn action_row(
         if spec.mouse {
             // You cannot click a button to capture a click, so the pointer button is a list.
             let cur = match bind.primary.trigger {
-                Trigger::Mouse(m) => m,
-                _ => MouseBtn::Right,
+                Trigger::Mouse(m) => Some(m),
+                _ => None,
             };
+            let listening = capture.as_ref().is_some_and(|c| c.action == a);
+            let text = if listening { "press a key…".to_string() } else { bind.primary.label() };
+            let text = if !listening && flagged.contains(&(a, 0)) { egui::RichText::new(text).color(WARN).strong() } else { egui::RichText::new(text) };
             egui::ComboBox::from_id_salt(("hms_kb_mouse", spec.id))
-                .selected_text(cur.label())
+                .selected_text(text)
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     for m in MouseBtn::ALL {
-                        if ui.selectable_label(cur == m, m.label()).clicked() && m != cur {
+                        if ui.selectable_label(cur == Some(m), m.label()).clicked() {
+                            *capture = None;
+                            changed |= cur != Some(m);
                             bind.primary = Binding::mouse(m);
-                            changed = true;
                         }
+                    }
+                    if a == Action::FlyLook && ui.selectable_label(cur.is_none(), "A keyboard key…").clicked() {
+                        *capture = Some(Capture::new(a, 0));
+                        *msg = None;
                     }
                 });
         } else {
@@ -1662,6 +1688,15 @@ fn action_row(
         }
     });
 
+    if a == Action::FlyLook {
+        ui.horizontal(|ui| {
+            ui.add_space(218.0);
+            changed |= ui.checkbox(&mut keys.fly_toggle, "Press once to start, again to stop")
+                .on_hover_text("Off: you fly while the button is held. On: one press starts flying and the next one stops it; Escape stops it too.")
+                .changed();
+        });
+    }
+
     // ---- drive an active capture for this row ----
     let active = capture.as_ref().filter(|c| c.action == a).cloned();
     if let Some(mut cap) = active {
@@ -1669,7 +1704,7 @@ fn action_row(
         let slot = cap.slot;
         // Camera keys capture by POSITION by default (that is what makes them work on AZERTY);
         // command shortcuts capture the letter.
-        let by_position = matches!(default_bind.primary.trigger, Trigger::Key { by_position: true, .. });
+        let by_position = a == Action::FlyLook || matches!(default_bind.primary.trigger, Trigger::Key { by_position: true, .. });
         let result = ui.input(|i| cap.update(i, ph, by_position));
         if let Some(why) = cap.refused.clone() {
             ui.label(egui::RichText::new(format!("  {why}")).small().color(WARN));
@@ -1729,6 +1764,36 @@ fn action_row(
 mod tests {
     use super::*;
     use egui::Key as K;
+
+    #[test]
+    fn the_fly_button_holds_or_toggles() {
+        let step = |on, toggle, pressed, down, over| fly_step(on, toggle, pressed, down, over, false);
+        // held
+        assert!(step(false, false, true, true, true));
+        assert!(step(true, false, false, true, false), "it goes on when the pointer leaves the viewport");
+        assert!(!step(true, false, false, false, true), "letting go ends it");
+        assert!(!step(false, false, true, true, false) && !step(false, false, false, true, true), "it starts with a press over the viewport");
+        // toggled
+        assert!(step(false, true, true, true, true));
+        assert!(step(true, true, false, true, true) && step(true, true, false, false, false), "letting go keeps flying");
+        assert!(!step(true, true, true, true, false), "the second press ends it");
+        assert!(!step(false, true, true, true, false));
+        assert!(!fly_step(true, true, false, false, true, true) && !fly_step(true, false, false, true, true, true), "Escape ends both");
+    }
+
+    #[test]
+    fn a_fly_key_and_the_toggle_are_saved_and_clashes_are_shown() {
+        let mut k = Keybinds::default();
+        assert!(!Keybinds::from_json(&k.to_json()).fly_toggle, "held is the default");
+        k.fly_toggle = true;
+        k.set_bind(Action::FlyLook, Bind::one(Binding::pos(K::Space)));
+        let back = Keybinds::from_json(&k.to_json());
+        assert!(back.fly_toggle && back.bind(Action::FlyLook) == Bind::one(Binding::pos(K::Space)));
+        assert!(k.conflicts().is_empty(), "test mode's jump is never read while editing: {:?}", k.conflicts());
+        k.set_bind(Action::FlyLook, Bind::one(Binding::key(K::G)));
+        assert!(k.is_conflicted(Action::FlyLook, 0) && k.is_conflicted(Action::ModalMove, 0), "G would fly and move at once");
+        for m in MouseBtn::ALL { assert_eq!(Binding::parse(&Binding::mouse(m).to_spec()), Some(Binding::mouse(m))); }
+    }
 
     /// Build a real `InputState` from raw events so the resolver can be tested the way the app
     /// actually calls it.

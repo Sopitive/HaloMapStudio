@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.5 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.6 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -61,7 +61,7 @@
 <div class="note"><p>Steam Workshop maps are listed separately from the built-in ones. Xbox / Microsoft Store installs are probed only when no Steam install is found (see <a href="maps-and-variants.html#discovery">map discovery</a>).</p></div>
 
 <h2 id="install">Install</h2>
-<p>Download the archive for your platform from <a href="https://github.com/Sopitive/HaloMapStudio/releases">GitHub Releases</a> (<code>HaloMapStudio-1.9.5-windows-x64.zip</code> / <code>HaloMapStudio-1.9.5-linux-x64.zip</code>; each has a matching <code>.sha256</code> checksum file). There is no installer.</p>
+<p>Download the archive for your platform from <a href="https://github.com/Sopitive/HaloMapStudio/releases">GitHub Releases</a> (<code>HaloMapStudio-1.9.6-windows-x64.zip</code> / <code>HaloMapStudio-1.9.6-linux-x64.zip</code>; each has a matching <code>.sha256</code> checksum file). There is no installer.</p>
 <h3>Windows</h3>
 <ol>
   <li>Unzip anywhere (for example <code>%USERPROFILE%\Tools\HaloMapStudio\</code>).</li>
@@ -122,7 +122,7 @@
 <tr><td><code>updates.json</code>, <code>updates/</code></td><td>The <a href="#updating">updater</a>'s state (automatic check on/off, last check time, last seen and skipped versions) and its downloaded archives.</td></tr>
 <tr><td><code>recovery/</code></td><td>Session snapshots written before an update restart (<code>&lt;stamp&gt;.mmsproj</code> + <code>&lt;stamp&gt;.mvar</code> + <code>&lt;stamp&gt;.recovery.json</code>); removed once restored or discarded.</td></tr>
 <tr><td><code>forge_fx.txt</code>, <code>scaled_objects.txt</code>, <code>shadow_casters.txt</code></td><td>The Settings window's <em>Forge special FX</em>, <em>Scaled objects</em> and <em>Shadow casters (Forge)</em> switches (<code>1</code> / <code>0</code>; missing = on).</td></tr>
-<tr><td><code>map_spawns.txt</code>, <code>physics_outlines.txt</code>, <code>wire_xray.txt</code>, <code>soft_ceilings.txt</code>, <code>hard_floor.txt</code>, <code>playable_bounds.txt</code></td><td>The View menu's <em>Show map spawn points</em>, <em>Show physics outlines</em>, <em>Selection wireframe through objects</em>, <em>Soft ceilings</em>, <em>Hard floor</em> and <em>Playable BSP bounds</em> overlays (<code>1</code> / <code>0</code>; missing = the default).</td></tr>
+<tr><td><code>map_spawns.txt</code>, <code>physics_outlines.txt</code>, <code>wireframe.txt</code>, <code>wire_xray.txt</code>, <code>soft_ceilings.txt</code>, <code>hard_floor.txt</code>, <code>playable_bounds.txt</code></td><td>The View menu's <em>Show map spawn points</em>, <em>Show physics outlines</em>, <em>Selection wireframe</em>, <em>Selection wireframe through objects</em>, <em>Soft ceilings</em>, <em>Hard floor</em> and <em>Playable BSP bounds</em> overlays (<code>1</code> / <code>0</code>; missing = the default).</td></tr>
 </table></div>
 <p>Named projects can be saved anywhere with <em>File ▸ Save Project As…</em> (<code>.mmsproj</code>) and reopened with <em>File ▸ Open Project…</em>; once a project has a name, <em>File ▸ Save Project (name)</em> re-saves it without a dialog. Opening a project restores the camera, reloads its map and variant, and restores any per-object SCALED / SHADOW overrides (they are not part of the <code>.mvar</code>). Lighting sliders and the geometry toggles are <strong>not</strong> persisted between runs; the five switches listed above are.</p>
 
@@ -139,7 +139,7 @@
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.9.5 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.6 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

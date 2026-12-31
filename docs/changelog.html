@@ -11,7 +11,7 @@
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header class="top">
-  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.5 docs</span></a>
+  <a class="brand" href="index.html"><span class="logo">H</span> Halo Map Studio <span class="ver">v1.9.6 docs</span></a>
   <button class="navtoggle" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">Menu</button>
 </header>
 <div class="wrap">
@@ -44,7 +44,25 @@
 <h1>Changelog</h1>
 <p class="lead">Release notes are published alongside each build on <a href="https://github.com/Sopitive/HaloMapStudio/releases">GitHub Releases</a>. This page summarises them.</p>
 
-<h2>v1.9.5 — 2026-12-30 <span class="tag">current</span></h2>
+<h2>v1.9.6 — 2026-12-30 <span class="tag">current</span></h2>
+<p><strong>Fly without holding a mouse button, use any key to fly, and turn off the selection wireframe.</strong></p>
+
+<h3>Added</h3>
+<ul>
+  <li><strong>You can fly without holding a button.</strong> In Settings &gt; Controls &amp; keyboard, on the Fly / look around row, tick "Press once to start, again to stop". Escape also stops.</li>
+  <li><strong>Any key can be the fly button.</strong> The same row now takes a keyboard key or either side mouse button. The movement keys can be changed on that page too, as before.</li>
+  <li><strong>You can turn off the selection wireframe.</strong> Untick View &gt; Overlays &gt; Selection wireframe. It still shows while you move, turn or scale something, so you can see where it will go. Scripts can use the wireframe command.</li>
+</ul>
+
+<h3>Known limitations</h3>
+<ul>
+  <li>Sandbox's tower lights in Halo 3 show a gap and a detached glow.</li>
+  <li>Halo 3 water waves do not move the surface yet.</li>
+  <li>Each Halo 3 object or wall uses its nearest baked reflection; the game blends two.</li>
+  <li>Some Halo 3 effects are still not drawn, such as heat distortion.</li>
+</ul>
+
+<h2>v1.9.5 — 2026-12-30</h2>
 <p><strong>Reach variants with a named location load and save correctly again: no more missing objects or junk ones nobody placed.</strong></p>
 
 <h3>Fixed</h3>
@@ -539,7 +557,7 @@
 
 <footer class="foot">
 <p>Halo Map Studio is free for noncommercial use under the PolyForm Noncommercial License 1.0.0; commercial use needs a <a href="license.html">commercial licence</a>. Copyright © 2026 Sopitive. Halo, Halo: Reach, Halo 4 and The Master Chief Collection are trademarks of Microsoft Corporation; this project is not affiliated with or endorsed by Microsoft or 343 Industries and ships no game content.</p>
-<p class="small">Documentation written against the v1.9.5 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
+<p class="small">Documentation written against the v1.9.6 source (2026-12-30). Pages marked with a notice describe a UI that is being reorganised; labels and screenshots may lag the current build.</p>
 </footer>
 </main>
 </div>

@@ -46,6 +46,7 @@ pub const DEFAULT_SCRIPT: &str = "\
 # screenfx on|off|get         placed Forge special-FX screen effects (off = map default only)
 # mapspawns on|off|get        show the MAP's own (scenario) spawn markers; off (default) hides them
 # outlines on|off|get         hidden-block physics hulls (View > Show hidden-block physics hulls); on by default
+# wireframe on|off|get       draw the selection wireframe (View menu); on by default
 # wirexray on|off|get        draw the SELECTION wireframe through other objects (View menu); off by default
 # precision [get] | precision <datum> | precision worst [n] | precision snap [selection|all|<datum>]
 #     | precision ghost [on|off] [<factor>]   predicted .mvar save error (quantisation) + the viewport ghost
@@ -346,6 +347,8 @@ pub enum EditorCommand {
     /// #wire-visible  `wirexray on|off`: draw the selection wireframe THROUGH other objects
     /// (View > "Selection wireframe through objects", default off); `wirexray get` (None) reports.
     WireXray(Option<bool>),
+    /// `wireframe on|off|get`: draw the selection wireframe at all (View > "Selection wireframe").
+    Wireframe(Option<bool>),
     /// #cannon-preview  `cannontraj on|off|get`: the selected man cannon's landing-spot preview.
     CannonPreview(Option<bool>),
     /// #quant-error  `precision …`: the save-precision prediction -- what pose the `.mvar` will
@@ -907,6 +910,7 @@ pub fn parse_line(line: &str) -> Result<Option<EditorCommand>, String> {
             EditorCommand::Precision { sub, args }
         }
         // #wire-visible  the selection wireframe's depth mode (View menu).
+        "wireframe" | "wire" => EditorCommand::Wireframe(parse_onoff_get(t.get(1).copied(), "wireframe")?),
         "wirexray" | "wire_xray" | "wirethrough" | "xraywire" => {
             EditorCommand::WireXray(parse_onoff_get(t.get(1).copied(), "wirexray")?)
         }
@@ -1305,6 +1309,7 @@ mod obj_flag_grammar {
             EditorCommand::Precision { sub, args } => { assert_eq!(sub, "ghost"); assert_eq!(args, vec!["on".to_string(), "x40".to_string()]); }
             c => panic!("{c:?}"),
         }
+        assert!(matches!(parse_line("wireframe off"), Ok(Some(EditorCommand::Wireframe(Some(false))))));
         assert!(matches!(parse_line("wirexray on"), Ok(Some(EditorCommand::WireXray(Some(true))))));
         assert!(matches!(parse_line("wirexray off"), Ok(Some(EditorCommand::WireXray(Some(false))))));
         assert!(matches!(parse_line("wirexray"), Ok(Some(EditorCommand::WireXray(None)))));
